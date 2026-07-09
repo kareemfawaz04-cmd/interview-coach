@@ -264,19 +264,74 @@ setting up the project.
 
 ---
 
-## Phase 5 — Final review — NOT STARTED
+## Phase 5 — Final review — ✅ DONE (committed & pushed) — 🎉 PROJECT COMPLETE
+
+**Repo:** https://github.com/kareemfawaz04-cmd/interview-coach
+**Commit:** `1708ca4` — "Phase 5 (final): combined report synthesizing Q&A, voice, and body analyses"
 
 Combine Phase 2–4 outputs into one structured, clean, readable report
 per session: overall score/impression, top strengths, top 3 things to
 fix, and a section-by-section breakdown — something the user would
 actually review before a real interview.
 
-**Anticipated approach:** primarily a synthesis/formatting step over
-already-generated Phase 2–4 outputs (one more, larger LLM reasoning
-call to combine them into the final structured report — paid API,
-flagged before building, but should be the last remaining recurring
-cost per session since raw transcription/landmark extraction stays
-local/free).
+Built:
+- `POST /api/sessions/{id}/final-report` — requires the Q&A, voice/tone,
+  and body language analyses to already exist for the session; returns
+  a clear 409 listing exactly which are missing rather than
+  auto-triggering them (user must run each analysis step first). Sends
+  only the three already-generated text/JSON results (never raw
+  audio/video) to Claude for one synthesis call producing:
+  `overall_score` (1–10), `overall_impression`, `strengths`,
+  `top_fixes` (exactly 3, each with fix/why/how), and a per-section
+  (qa/voice/body) headline + review. The prompt asks Claude to
+  cross-reference the three analyses (e.g. hesitant answers + long
+  pauses + closed posture reinforcing each other). Stored via `INSERT
+  OR REPLACE` in a new `final_reports` table — regenerating replaces
+  it.
+- `GET /api/sessions/{id}/final-report` — fetch stored report, 404 if
+  none.
+- Same `ANTHROPIC_API_KEY` missing → clear 500 pattern as Phases 2–4.
+- Frontend: a visually distinct "★ Final Report" button (purple
+  gradient) after the three analysis buttons, with a tooltip on
+  prerequisites. Renders the overall score/impression prominently,
+  strengths, top 3 fixes, and section-by-section breakdown — this is
+  the capstone/main deliverable of the app.
+- `tests/test_final.py`: 14 new pytest tests — all 7 combinations of
+  missing prerequisites (tested against real stored rows via the
+  actual Phase 2–4 endpoints, not faked DB state), successful
+  synthesis (verified it actually receives the stored analysis data),
+  regeneration replaces stored report, missing API key, synthesis
+  failure, fetch-missing 404.
+  **53/53 total tests passing** (5 Phase 1 + 8 Phase 2 + 12 Phase 3 +
+  14 Phase 4 + 14 Phase 5) — independently re-verified: ran pytest
+  myself, booted the live server, uploaded a real test file, hit
+  `/final-report` with zero prerequisites run and confirmed the exact
+  expected 409 listing all three missing analyses by name, with no
+  auto-triggering and no crash.
+
+---
+
+## 🎉 Project status: all 5 phases complete
+
+All phases built, independently verified (not just trusting Claude
+Code CLI's self-reports — every phase had its tests re-run personally
+and its live endpoints hit for real), committed, and pushed. The app
+now takes an uploaded/recorded interview video all the way through to
+a single combined coaching report: transcription → Q&A review →
+voice/tone review → body language review → synthesized final report.
+
+**Full run instructions:**
+```bash
+cd ~/projects/interview-coach
+export ANTHROPIC_API_KEY=sk-...
+.venv/bin/uvicorn main:app --reload
+# open http://127.0.0.1:8000
+```
+
+**System prerequisites (Linux):** `sudo apt install libgles2` (required
+for MediaPipe body-language landmark detection to function — this was
+caught by independent verification, not the mocked test suite, in
+Phase 4).
 
 ---
 
