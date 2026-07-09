@@ -1,15 +1,17 @@
-"""interview-coach — Phases 1–3: upload/record/playback + Q&A analysis
-+ voice & tone analysis.
+"""interview-coach — Phases 1–4: upload/record/playback + Q&A analysis
++ voice & tone analysis + body language analysis.
 
 Local-only, single-user FastAPI app. Recordings are stored on disk under
 storage/recordings/ and metadata is kept in a local SQLite database.
-Transcription and voice signal processing (pace, pauses, filler words,
-energy) run locally (faster-whisper + numpy); the Q&A review and the
-voice-narrative steps use the Anthropic Claude API (requires
-ANTHROPIC_API_KEY) — text/metrics only, never audio.
+Transcription, voice signal processing (pace, pauses, filler words,
+energy) and body-landmark extraction (MediaPipe: face, hands, pose) all
+run locally; the Q&A review, voice-narrative, and body-language-narrative
+steps use the Anthropic Claude API (requires ANTHROPIC_API_KEY) —
+text/metrics/landmark-summaries only, never audio, video, or image frames.
 """
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -71,6 +73,17 @@ def init_storage() -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS voice_analyses (
+                session_id TEXT PRIMARY KEY
+                    REFERENCES sessions(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                narrative_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS body_analyses (
                 session_id TEXT PRIMARY KEY
                     REFERENCES sessions(id) ON DELETE CASCADE,
                 created_at TEXT NOT NULL,
@@ -727,3 +740,529 @@ def get_voice_analysis(session_id: str) -> dict:
             status_code=404, detail="No voice analysis found for this session."
         )
     return voice_analysis_to_dict(row)
+
+
+# --- Phase 4: body language analysis -----------------------------------------
+#
+# Landmark extraction is local and free: video frames are decoded with
+# faster-whisper's bundled PyAV and run through MediaPipe Holistic (face,
+# hands, pose) at a sparse sample rate. Raw frames NEVER leave the machine and
+# are NEVER sent to any LLM — only numeric landmark-derived signals (expression
+# ratios, gesture movement, posture geometry) are summarized per time window
+# and sent to the Claude API for the interpretive narrative.
+
+BODY_SAMPLE_FPS = 1.0  # frames analyzed per second of video
+MIN_BODY_WINDOW_SECONDS = 5.0
+MAX_BODY_TIMELINE_POINTS = 120  # same cap as the Phase 3 energy timeline
+POSE_VISIBILITY_THRESHOLD = 0.5
+SMILE_SCORE_THRESHOLD = 0.02  # mouth-corner lift (fraction of face height)
+FROWN_SCORE_THRESHOLD = -0.01
+
+# MediaPipe Tasks holistic model (~14 MB): downloaded once on first body
+# analysis and cached, like the Whisper model. Override the cache location
+# with INTERVIEW_COACH_MP_MODEL.
+MP_HOLISTIC_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/holistic_landmarker/"
+    "holistic_landmarker/float16/latest/holistic_landmarker.task"
+)
+MP_MODEL_PATH = Path(
+    os.environ.get(
+        "INTERVIEW_COACH_MP_MODEL",
+        Path.home() / ".cache" / "interview-coach" / "holistic_landmarker.task",
+    )
+)
+
+# FaceMesh landmark indices used for the expression geometry.
+_FACE_MOUTH_LEFT, _FACE_MOUTH_RIGHT = 61, 291
+_FACE_LIP_TOP, _FACE_LIP_BOTTOM = 13, 14
+_FACE_LEFT, _FACE_RIGHT = 234, 454
+_FACE_FOREHEAD, _FACE_CHIN = 10, 152
+_FACE_LEFT_BROW, _FACE_RIGHT_BROW = 105, 334
+_FACE_LEFT_EYE, _FACE_RIGHT_EYE = 159, 386
+
+# Pose landmark indices (MediaPipe Pose).
+_POSE_NOSE, _POSE_LEFT_SHOULDER, _POSE_RIGHT_SHOULDER = 0, 11, 12
+
+BODY_SYSTEM_PROMPT = """\
+You are an experienced interview coach. You are given objective body-language
+signals computed locally from a candidate's recorded interview video using
+MediaPipe landmark detection (you are NOT given any images or video — only
+numbers derived from landmark geometry). All positions are in normalized image
+coordinates (0..1, y increases downward); all timestamps are seconds from the
+start of the recording. The signals are:
+- expression: "smile_score" is mouth-corner lift as a fraction of face height
+  (clearly positive = smiling, near zero = neutral, negative = corners turned
+  down); "brow_raise" is eyebrow-to-eye distance as a fraction of face height
+  (higher = raised brows / more animated); "mouth_open" similarly normalized.
+- gesture: "gesture_activity" is hand (wrist) movement speed in normalized
+  image widths per second (0 = hands still, ~0.1+ = actively gesturing);
+  "hands_visible_pct" is how often at least one hand is in frame.
+- posture: "shoulder_tilt_deg" is the shoulder line's deviation from
+  horizontal; "head_drop" is nose height relative to the shoulder midpoint in
+  shoulder-widths (a session-over-session INCREASE means the head moved down /
+  toward the shoulders — slouching or looking down); "sway" is side-to-side
+  drift of the shoulder midpoint within a window (higher = fidgeting/swaying).
+- detection percentages show how often a face/pose/hands were visible at all.
+
+Respond with ONLY a JSON object (no markdown fences, no commentary) with this
+exact shape:
+{
+  "narrative": "a few paragraphs, written directly to the candidate, interpreting what their facial expressions, hand gestures, and posture likely conveyed to an interviewer (warmth, engagement, nervousness, stiffness, confidence), and how to improve",
+  "moments": [
+    {
+      "timestamp": "M:SS",
+      "kind": "helped" or "hurt",
+      "observation": "what the body language did at this moment and how it likely read to the interviewer",
+      "fix": "one concrete, actionable way to keep or fix it"
+    }
+  ]
+}
+
+Ground every claim in the numbers provided and cite specific moments from the
+timeline. Include the most notable helped/hurt moments (roughly 3-8), in
+chronological order. Be measured: these are geometric proxies, so describe
+tendencies ("you appeared to...", "this likely read as...") rather than
+certainties."""
+
+
+def _landmark_xy(landmarks, index: int) -> tuple[float, float]:
+    lm = landmarks[index]
+    return lm.x, lm.y
+
+
+def _dist(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+
+
+def _face_signals(landmarks) -> dict | None:
+    """Expression proxies from FaceMesh landmark geometry (no pixels)."""
+    face_height = _dist(
+        _landmark_xy(landmarks, _FACE_FOREHEAD), _landmark_xy(landmarks, _FACE_CHIN)
+    )
+    face_width = _dist(
+        _landmark_xy(landmarks, _FACE_LEFT), _landmark_xy(landmarks, _FACE_RIGHT)
+    )
+    if face_height <= 0 or face_width <= 0:
+        return None
+    lip_top = _landmark_xy(landmarks, _FACE_LIP_TOP)
+    lip_bottom = _landmark_xy(landmarks, _FACE_LIP_BOTTOM)
+    corner_l = _landmark_xy(landmarks, _FACE_MOUTH_LEFT)
+    corner_r = _landmark_xy(landmarks, _FACE_MOUTH_RIGHT)
+    mouth_center_y = (lip_top[1] + lip_bottom[1]) / 2
+    corners_y = (corner_l[1] + corner_r[1]) / 2
+    brow_raise = (
+        abs(landmarks[_FACE_LEFT_BROW].y - landmarks[_FACE_LEFT_EYE].y)
+        + abs(landmarks[_FACE_RIGHT_BROW].y - landmarks[_FACE_RIGHT_EYE].y)
+    ) / 2
+    return {
+        # y grows downward, so corners above mouth center => positive lift.
+        "smile": round((mouth_center_y - corners_y) / face_height, 4),
+        "mouth_open": round(_dist(lip_top, lip_bottom) / face_height, 4),
+        "mouth_width": round(_dist(corner_l, corner_r) / face_width, 4),
+        "brow_raise": round(brow_raise / face_height, 4),
+    }
+
+
+def _pose_signals(landmarks) -> dict | None:
+    """Nose + shoulder positions when both shoulders are confidently visible."""
+    left, right = landmarks[_POSE_LEFT_SHOULDER], landmarks[_POSE_RIGHT_SHOULDER]
+    for shoulder in (left, right):
+        visibility = getattr(shoulder, "visibility", None)
+        if visibility is not None and visibility < POSE_VISIBILITY_THRESHOLD:
+            return None
+    nose = landmarks[_POSE_NOSE]
+    return {
+        "nose": [round(nose.x, 4), round(nose.y, 4)],
+        "left_shoulder": [round(left.x, 4), round(left.y, 4)],
+        "right_shoulder": [round(right.x, 4), round(right.y, 4)],
+    }
+
+
+def _get_holistic_model_path() -> Path:
+    """Download and cache the MediaPipe holistic .task model on first use."""
+    if not MP_MODEL_PATH.is_file():
+        import urllib.request
+
+        MP_MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = MP_MODEL_PATH.with_suffix(".download")
+        urllib.request.urlretrieve(MP_HOLISTIC_MODEL_URL, tmp_path)
+        tmp_path.replace(MP_MODEL_PATH)
+    return MP_MODEL_PATH
+
+
+def extract_body_landmarks(path: Path, sample_fps: float = BODY_SAMPLE_FPS) -> list[dict]:
+    """Run MediaPipe holistic landmarking over sparsely sampled video frames,
+    locally.
+
+    Returns one dict per sampled frame with numeric landmark-derived signals:
+    {"time", "face": {...}|None, "hands": {"left": [x,y]|None, "right": ...},
+    "pose": {...}|None}. Raw frames never leave this function. Tests
+    monkeypatch this function so mediapipe is never imported or downloaded.
+    """
+    import av
+    import mediapipe as mp
+    import numpy as np
+    from mediapipe.tasks import python as mp_tasks
+    from mediapipe.tasks.python import vision as mp_vision
+
+    options = mp_vision.HolisticLandmarkerOptions(
+        base_options=mp_tasks.BaseOptions(
+            model_asset_path=str(_get_holistic_model_path())
+        ),
+        running_mode=mp_vision.RunningMode.IMAGE,
+    )
+
+    def wrist_xy(hand_landmarks):
+        if not hand_landmarks:
+            return None
+        wrist = hand_landmarks[0]
+        return [round(wrist.x, 4), round(wrist.y, 4)]
+
+    interval = 1.0 / max(sample_fps, 0.01)
+    frames: list[dict] = []
+    with av.open(str(path)) as container:
+        if not container.streams.video:
+            raise ValueError("This recording has no video stream.")
+        stream = container.streams.video[0]
+        with mp_vision.HolisticLandmarker.create_from_options(options) as landmarker:
+            next_time = 0.0
+            for frame in container.decode(stream):
+                t = frame.time
+                if t is None or t + 1e-6 < next_time:
+                    continue
+                next_time = t + interval
+                # PyAV frames can be row-padded (non-contiguous); MediaPipe
+                # silently misreads that memory, so force a contiguous copy.
+                image = mp.Image(
+                    image_format=mp.ImageFormat.SRGB,
+                    data=np.ascontiguousarray(frame.to_ndarray(format="rgb24")),
+                )
+                result = landmarker.detect(image)
+                frames.append(
+                    {
+                        "time": round(t, 2),
+                        "face": _face_signals(result.face_landmarks)
+                        if result.face_landmarks
+                        else None,
+                        "hands": {
+                            "left": wrist_xy(result.left_hand_landmarks),
+                            "right": wrist_xy(result.right_hand_landmarks),
+                        },
+                        "pose": _pose_signals(result.pose_landmarks)
+                        if result.pose_landmarks
+                        else None,
+                    }
+                )
+    return frames
+
+
+def _mean(values: list[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def _std(values: list[float]) -> float | None:
+    if not values:
+        return None
+    mean = sum(values) / len(values)
+    return (sum((v - mean) ** 2 for v in values) / len(values)) ** 0.5
+
+
+def _round_opt(value: float | None, digits: int = 4) -> float | None:
+    return round(value, digits) if value is not None else None
+
+
+def _expression_label(smile_score: float | None) -> str:
+    if smile_score is None:
+        return "no face"
+    if smile_score > SMILE_SCORE_THRESHOLD:
+        return "smiling"
+    if smile_score < FROWN_SCORE_THRESHOLD:
+        return "frowning"
+    return "neutral"
+
+
+def _gesture_speeds(frames: list[dict]) -> list[dict]:
+    """Wrist movement speed between consecutive sampled frames.
+
+    Returns [{"time", "speed"}] where speed is normalized image units per
+    second, averaged over whichever hands are visible in both frames.
+    """
+    speeds = []
+    for prev, cur in zip(frames, frames[1:]):
+        dt = cur["time"] - prev["time"]
+        if dt <= 0:
+            continue
+        per_hand = []
+        for side in ("left", "right"):
+            a, b = prev["hands"].get(side), cur["hands"].get(side)
+            if a and b:
+                per_hand.append(_dist(a, b) / dt)
+        if per_hand:
+            speeds.append({"time": cur["time"], "speed": sum(per_hand) / len(per_hand)})
+    return speeds
+
+
+def _posture_signals(pose: dict) -> dict:
+    """Per-frame posture geometry from nose + shoulder positions."""
+    (lx, ly), (rx, ry) = pose["left_shoulder"], pose["right_shoulder"]
+    _nose_x, nose_y = pose["nose"]
+    mid_x, mid_y = (lx + rx) / 2, (ly + ry) / 2
+    width = _dist((lx, ly), (rx, ry))
+    # Shoulder-line angle folded into (-90, 90]: the person's left shoulder is
+    # usually on the image's right, so the raw atan2 of a level line is ~180°.
+    tilt = math.degrees(math.atan2(ry - ly, rx - lx))
+    if tilt > 90:
+        tilt -= 180
+    elif tilt <= -90:
+        tilt += 180
+    return {
+        "tilt_deg": tilt,
+        # y grows downward: a larger value means the nose sits lower relative
+        # to the shoulders (slouching / looking down).
+        "head_drop": (nose_y - mid_y) / width if width > 0 else 0.0,
+        "mid_x": mid_x,
+    }
+
+
+def compute_body_metrics(frames: list[dict], duration_seconds: float | None) -> dict:
+    """Aggregate per-frame landmark signals into a compact windowed summary.
+
+    Pure local math over the numeric signals returned by
+    extract_body_landmarks — nothing here touches pixels or the network.
+    """
+    n = len(frames)
+    face_frames = [f for f in frames if f["face"]]
+    pose_frames = [f for f in frames if f["pose"]]
+    hand_frames = [f for f in frames if f["hands"].get("left") or f["hands"].get("right")]
+
+    span_start = frames[0]["time"]
+    span_end = max(frames[-1]["time"], span_start + 1e-9)
+    span = span_end - span_start
+    window_seconds = max(MIN_BODY_WINDOW_SECONDS, span / MAX_BODY_TIMELINE_POINTS)
+    n_windows = min(
+        MAX_BODY_TIMELINE_POINTS, max(1, math.ceil(span / window_seconds - 1e-9))
+    )
+
+    def window_index(time: float) -> int:
+        return min(int((time - span_start) / window_seconds), n_windows - 1)
+
+    speeds = _gesture_speeds(frames)
+    postures = [(f["time"], _posture_signals(f["pose"])) for f in pose_frames]
+
+    buckets: list[list[dict]] = [[] for _ in range(n_windows)]
+    for f in frames:
+        buckets[window_index(f["time"])].append(f)
+
+    windows = []
+    for i, w_frames in enumerate(buckets):
+        if not w_frames:
+            continue
+        t0 = span_start + i * window_seconds
+        t1 = min(t0 + window_seconds, span_end)
+        smiles = [f["face"]["smile"] for f in w_frames if f["face"]]
+        w_speeds = [s["speed"] for s in speeds if window_index(s["time"]) == i]
+        w_post = [p for pt_, p in postures if window_index(pt_) == i]
+        w_hands = [
+            f for f in w_frames
+            if f["hands"].get("left") or f["hands"].get("right")
+        ]
+        smile_mean = _mean(smiles)
+        windows.append(
+            {
+                "start": round(t0, 1),
+                "end": round(t1, 1),
+                "expression": _expression_label(smile_mean),
+                "smile_score": _round_opt(smile_mean),
+                "brow_raise": _round_opt(
+                    _mean([f["face"]["brow_raise"] for f in w_frames if f["face"]])
+                ),
+                "gesture_activity": _round_opt(_mean(w_speeds)),
+                "hands_visible_pct": round(len(w_hands) / len(w_frames) * 100, 1),
+                "shoulder_tilt_deg": _round_opt(
+                    _mean([p["tilt_deg"] for p in w_post]), 1
+                ),
+                "head_drop": _round_opt(_mean([p["head_drop"] for p in w_post])),
+                "sway": _round_opt(_std([p["mid_x"] for p in w_post])),
+            }
+        )
+
+    smile_scores = [f["face"]["smile"] for f in face_frames]
+    speed_values = [s["speed"] for s in speeds]
+    head_drops = [p["head_drop"] for _, p in postures]
+    tilts = [p["tilt_deg"] for _, p in postures]
+    most_active = max(speeds, key=lambda s: s["speed"], default=None)
+
+    return {
+        "duration_seconds": duration_seconds,
+        "frames_sampled": n,
+        "sample_fps": BODY_SAMPLE_FPS,
+        "window_seconds": round(window_seconds, 1),
+        "detection": {
+            "face_pct": round(len(face_frames) / n * 100, 1),
+            "pose_pct": round(len(pose_frames) / n * 100, 1),
+            "any_hand_pct": round(len(hand_frames) / n * 100, 1),
+        },
+        "expression": {
+            "smile_score_mean": _round_opt(_mean(smile_scores)),
+            "smile_score_std": _round_opt(_std(smile_scores)),
+            "smiling_pct": round(
+                sum(1 for s in smile_scores if s > SMILE_SCORE_THRESHOLD)
+                / len(smile_scores) * 100, 1,
+            ) if smile_scores else None,
+            "frowning_pct": round(
+                sum(1 for s in smile_scores if s < FROWN_SCORE_THRESHOLD)
+                / len(smile_scores) * 100, 1,
+            ) if smile_scores else None,
+        },
+        "gesture": {
+            "activity_mean": _round_opt(_mean(speed_values)),
+            "activity_std": _round_opt(_std(speed_values)),
+            "hands_visible_pct": round(len(hand_frames) / n * 100, 1),
+            "most_active": (
+                {"time": round(most_active["time"], 1),
+                 "speed": round(most_active["speed"], 4)}
+                if most_active else None
+            ),
+        },
+        "posture": {
+            "shoulder_tilt_mean_deg": _round_opt(_mean(tilts), 1),
+            "shoulder_tilt_std_deg": _round_opt(_std(tilts), 1),
+            "head_drop_mean": _round_opt(_mean(head_drops)),
+            "head_drop_std": _round_opt(_std(head_drops)),
+            "sway_overall": _round_opt(_std([p["mid_x"] for _, p in postures])),
+        },
+        "timeline": windows,
+    }
+
+
+def analyze_body_metrics(metrics: dict) -> dict:
+    """Send the computed landmark summary (never video/images) to the Claude
+    API; return the interpretive narrative + timestamped moments.
+
+    Tests monkeypatch this function to avoid real API calls.
+    """
+    import anthropic
+
+    client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from env
+    response = client.messages.create(
+        model=CLAUDE_MODEL,
+        max_tokens=8000,
+        system=BODY_SYSTEM_PROMPT,
+        messages=[
+            {
+                "role": "user",
+                "content": "Here are the computed body-language signals:\n\n"
+                + json.dumps(metrics, indent=2),
+            }
+        ],
+    )
+    reply = "".join(
+        block.text for block in response.content if block.type == "text"
+    )
+    parsed = extract_json(reply)
+    if not isinstance(parsed.get("narrative"), str) or not parsed["narrative"]:
+        raise ValueError("Model reply did not contain a 'narrative' string.")
+    moments = parsed.get("moments")
+    return {
+        "narrative": parsed["narrative"],
+        "moments": moments if isinstance(moments, list) else [],
+    }
+
+
+def body_analysis_to_dict(row: sqlite3.Row) -> dict:
+    narrative = json.loads(row["narrative_json"])
+    return {
+        "session_id": row["session_id"],
+        "created_at": row["created_at"],
+        "metrics": json.loads(row["metrics_json"]),
+        "narrative": narrative["narrative"],
+        "moments": narrative["moments"],
+    }
+
+
+@app.post("/api/sessions/{session_id}/analyze-body")
+def analyze_session_body(session_id: str) -> dict:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+    if row is None or not Path(row["stored_path"]).is_file():
+        raise HTTPException(status_code=404, detail="Recording not found.")
+
+    if not row["file_type"].startswith("video/"):
+        raise HTTPException(
+            status_code=422,
+            detail="Body language analysis needs a video recording; this "
+            "session is audio-only.",
+        )
+
+    # Fail fast before spending minutes on landmark extraction.
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise HTTPException(
+            status_code=500,
+            detail="ANTHROPIC_API_KEY is not set. The body language narrative "
+            "uses the Anthropic Claude API — export ANTHROPIC_API_KEY and "
+            "restart the server to enable body language analysis.",
+        )
+
+    try:
+        frames = extract_body_landmarks(Path(row["stored_path"]))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Landmark extraction failed: {exc}"
+        ) from exc
+    if not any(
+        f["face"] or f["pose"] or f["hands"].get("left") or f["hands"].get("right")
+        for f in frames
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="No person could be detected in this video.",
+        )
+
+    metrics = compute_body_metrics(frames, row["duration_seconds"])
+
+    try:
+        narrative = analyze_body_metrics(metrics)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Body language analysis failed: {exc}"
+        ) from exc
+
+    record = {
+        "session_id": session_id,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "metrics_json": json.dumps(metrics),
+        "narrative_json": json.dumps(narrative),
+    }
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO body_analyses VALUES "
+            "(:session_id, :created_at, :metrics_json, :narrative_json)",
+            record,
+        )
+
+    return {
+        "session_id": session_id,
+        "created_at": record["created_at"],
+        "metrics": metrics,
+        "narrative": narrative["narrative"],
+        "moments": narrative["moments"],
+    }
+
+
+@app.get("/api/sessions/{session_id}/body-analysis")
+def get_body_analysis(session_id: str) -> dict:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM body_analyses WHERE session_id = ?", (session_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=404, detail="No body language analysis found for this session."
+        )
+    return body_analysis_to_dict(row)

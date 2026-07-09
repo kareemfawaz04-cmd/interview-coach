@@ -1,9 +1,9 @@
 # Interview Coach
 
 A local-only, single-user web app for practicing and reviewing interviews. The
-long-term goal is an interview analysis coach built in phases — later phases
-will add body-language feedback and a combined final report. This repository
-currently implements **Phases 1–3**.
+long-term goal is an interview analysis coach built in phases — the last
+remaining phase will add a combined final report. This repository currently
+implements **Phases 1–4**.
 
 > ## ⚠️ Consent & Legality Disclaimer
 >
@@ -84,6 +84,58 @@ Phase 2) is also required for the voice narrative step — without it,
 `POST …/analyze-voice` returns the same kind of clear 500 error before any
 transcription work is done.
 
+## Phase 4 — body language analysis ✅ done
+
+- **Landmark extraction is local and free** — raw video frames are **never
+  sent to any LLM or vision API** (explicitly ruled out; only numeric
+  landmark-derived signals leave the machine). Video frames are decoded with
+  faster-whisper's bundled PyAV and sampled sparsely (1 fps), then run through
+  [MediaPipe](https://developers.google.com/mediapipe) holistic landmarking
+  (face mesh + hands + pose). The holistic `.task` model (~14 MB) is
+  downloaded automatically on first body analysis and cached under
+  `~/.cache/interview-coach/`; override the location with
+  `INTERVIEW_COACH_MP_MODEL`.
+- From the landmark geometry the app computes, per 5-second window (timeline
+  capped at 120 points, like Phase 3's energy timeline) plus overall:
+  - **Facial expression proxies** — mouth-corner lift relative to face height
+    (smiling / neutral / frowning), mouth openness/width, eyebrow raise.
+  - **Gesture activity** — wrist movement speed between sampled frames
+    (normalized image units per second) and how often hands are in frame.
+  - **Posture** — shoulder-line tilt from level, head height relative to the
+    shoulder midpoint (slouch / looking-down proxy), and side-to-side sway of
+    the shoulder midpoint (fidgeting proxy), plus face/pose visibility rates.
+- **The interpretive narrative uses the Anthropic Claude API** — only the
+  computed landmark summary is sent (never video, frames, or images). Claude
+  writes what the expressions, gestures, and posture likely conveyed to an
+  interviewer, flags timestamped moments that helped or hurt and why they
+  read that way, and gives concrete fixes.
+- Each session has an **Analyze Body Language** button next to the other two,
+  with a loading state; results (key stats, narrative, timestamped moments)
+  render inline and are stored in a new `body_analyses` SQLite table
+  (existing DBs upgrade in place).
+- Audio-only sessions (`.mp3`, `.wav`, `.m4a`) return a clear 422 — there is
+  no video to analyze. Videos where no person is ever detected also return a
+  422 instead of a meaningless review.
+- On Linux, mediapipe needs the system GLES library. If body analysis fails
+  with `libGLESv2.so.2: cannot open shared object file`, install it with:
+  `sudo apt install libgles2`
+
+### Endpoints (Phase 4)
+
+- `POST /api/sessions/{id}/analyze-body` — sample video frames, extract
+  MediaPipe landmarks locally, compute the windowed body-language summary, run
+  the Claude narrative step, store and return the result
+  (`{session_id, created_at, metrics, narrative, moments}`).
+- `GET /api/sessions/{id}/body-analysis` — return the stored body language
+  analysis (404 if not yet analyzed).
+
+New (optional) environment variable: `INTERVIEW_COACH_MP_MODEL` — path where
+the MediaPipe holistic model is cached (default
+`~/.cache/interview-coach/holistic_landmarker.task`). `ANTHROPIC_API_KEY`
+(already required since Phase 2) is also required for the body language
+narrative — without it, `POST …/analyze-body` returns the same kind of clear
+500 error before any landmark extraction work is done.
+
 ### ANTHROPIC_API_KEY required for analysis
 
 The analysis step calls the Claude API and needs an API key in the
@@ -138,4 +190,5 @@ storage/sessions.db     SQLite metadata + analyses store (gitignored)
 tests/test_smoke.py     Phase 1 smoke tests
 tests/test_analysis.py  Phase 2 analysis endpoint tests (whisper/Claude stubbed)
 tests/test_voice.py     Phase 3 voice analysis tests (whisper/audio/Claude stubbed)
+tests/test_body.py      Phase 4 body language tests (MediaPipe/Claude stubbed)
 ```

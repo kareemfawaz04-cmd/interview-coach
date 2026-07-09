@@ -12,6 +12,12 @@ anthropic>=0.69,<1.0
 # Audio decoding reuses faster-whisper's bundled PyAV — no librosa/soundfile.
 numpy>=1.26,<3.0
 
+# Phase 4 — body language landmark extraction (local, free). Video frames are
+# decoded with faster-whisper's bundled PyAV; only landmark-derived numbers
+# ever go to the Claude API. On Linux, mediapipe needs the system GLES
+# library: sudo apt install libgles2
+mediapipe>=0.10,<0.11
+
 # Tests
 pytest>=8.4,<10
 httpx>=0.28,<1.0

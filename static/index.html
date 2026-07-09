@@ -164,7 +164,7 @@
 
   <main>
     <h1>Interview Coach</h1>
-    <p class="subtitle">Upload or record interview sessions, then get an AI Q&amp;A review per question and voice &amp; tone feedback.</p>
+    <p class="subtitle">Upload or record interview sessions, then get an AI Q&amp;A review per question, voice &amp; tone feedback, and body language feedback.</p>
 
     <section>
       <h2>Upload a recording</h2>
@@ -282,6 +282,100 @@
       recordBtn.classList.add('stop');
       setStatus('');
     });
+
+    // --- Body language analysis (Phase 4) ---------------------------------
+
+    function renderBodyAnalysis(container, data) {
+      container.replaceChildren();
+      const m = data.metrics || {};
+
+      const stats = document.createElement('div');
+      stats.className = 'voice-stats';
+      const expr = m.expression || {};
+      const gesture = m.gesture || {};
+      const posture = m.posture || {};
+      const detection = m.detection || {};
+      for (const [label, value, extra] of [
+        ['Time smiling', expr.smiling_pct != null ? expr.smiling_pct + '%' : '—',
+          expr.frowning_pct ? expr.frowning_pct + '% frowning' : ''],
+        ['Gesture activity', gesture.activity_mean != null
+          ? gesture.activity_mean : '—',
+          gesture.hands_visible_pct != null
+            ? 'hands visible ' + gesture.hands_visible_pct + '%' : ''],
+        ['Shoulder tilt', posture.shoulder_tilt_mean_deg != null
+          ? posture.shoulder_tilt_mean_deg + '°' : '—', 'avg from level'],
+        ['Face in frame', detection.face_pct != null
+          ? detection.face_pct + '%' : '—', 'of sampled frames'],
+      ]) {
+        const stat = document.createElement('div');
+        stat.className = 'voice-stat';
+        const b = document.createElement('b');
+        b.textContent = value;
+        stat.appendChild(b);
+        stat.appendChild(document.createTextNode(label + (extra ? ' · ' + extra : '')));
+        stats.appendChild(stat);
+      }
+      container.appendChild(stats);
+
+      if (data.narrative) {
+        const p = document.createElement('p');
+        p.className = 'voice-narrative';
+        p.textContent = data.narrative;
+        container.appendChild(p);
+      }
+
+      for (const moment of data.moments || []) {
+        const div = document.createElement('div');
+        div.className = 'moment ' + (moment.kind === 'helped' ? 'helped' : 'hurt');
+        const stamp = document.createElement('span');
+        stamp.className = 'stamp';
+        stamp.textContent = moment.timestamp || '';
+        div.appendChild(stamp);
+        div.appendChild(document.createTextNode(moment.observation || ''));
+        if (moment.fix) {
+          const fix = document.createElement('div');
+          fix.className = 'fix';
+          fix.textContent = 'Fix: ' + moment.fix;
+          div.appendChild(fix);
+        }
+        container.appendChild(div);
+      }
+    }
+
+    async function analyzeBody(session, sessionRow, btn) {
+      const detailRow = ensureDetailRow(sessionRow, 'body-row');
+      const cell = detailRow.firstElementChild;
+      btn.disabled = true;
+      btn.textContent = 'Analyzing…';
+      cell.innerHTML = '<p class="analysis-loading">Extracting body landmarks and analyzing — this can take a few minutes for long recordings…</p>';
+      try {
+        // Reuse a stored body analysis if one exists; a second click
+        // ("Re-analyze") forces a fresh run.
+        let res = null;
+        if (!btn.dataset.loaded) {
+          res = await fetch('/api/sessions/' + session.id + '/body-analysis');
+        }
+        if (!res || res.status === 404) {
+          res = await fetch('/api/sessions/' + session.id + '/analyze-body', { method: 'POST' });
+        }
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.detail || ('Body language analysis failed (HTTP ' + res.status + ')'));
+        }
+        renderBodyAnalysis(cell, await res.json());
+        btn.dataset.loaded = '1';
+        btn.textContent = 'Re-analyze Body Language';
+      } catch (err) {
+        cell.innerHTML = '';
+        const p = document.createElement('p');
+        p.className = 'analysis-error';
+        p.textContent = err.message;
+        cell.appendChild(p);
+        btn.textContent = 'Analyze Body Language';
+      } finally {
+        btn.disabled = false;
+      }
+    }
 
     // --- Session list & playback ----------------------------------------
     const sessionsEl = document.getElementById('sessions');
@@ -563,7 +657,14 @@
           e.stopPropagation();
           analyzeVoice(s, tr, voiceBtn);
         });
-        actionTd.append(analyzeBtn, voiceBtn);
+        const bodyBtn = document.createElement('button');
+        bodyBtn.className = 'analyze';
+        bodyBtn.textContent = 'Analyze Body Language';
+        bodyBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          analyzeBody(s, tr, bodyBtn);
+        });
+        actionTd.append(analyzeBtn, voiceBtn, bodyBtn);
         tr.appendChild(actionTd);
         tr.addEventListener('click', () => playSession(s, tr));
         tbody.appendChild(tr);
