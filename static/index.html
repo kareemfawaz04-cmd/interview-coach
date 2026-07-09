@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Interview Coach</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --text: #1c2733;
+      --muted: #5b6b7b;
+      --accent: #2563eb;
+      --accent-dark: #1d4ed8;
+      --danger: #b91c1c;
+      --border: #dde3ea;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .disclaimer {
+      background: #fef3c7;
+      border-bottom: 2px solid #f59e0b;
+      color: #78350f;
+      padding: 0.75rem 1.5rem;
+      font-size: 0.95rem;
+      text-align: center;
+    }
+    .disclaimer strong { display: block; margin-bottom: 0.15rem; }
+    main {
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 1.5rem;
+    }
+    h1 { font-size: 1.6rem; margin: 0.5rem 0 0.25rem; }
+    .subtitle { color: var(--muted); margin: 0 0 1.5rem; }
+    section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.25rem 1.5rem;
+      margin-bottom: 1.25rem;
+    }
+    h2 { font-size: 1.1rem; margin: 0 0 0.75rem; }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 0.5rem 1.1rem;
+      font-size: 0.95rem;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: var(--accent-dark); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.stop { background: var(--danger); }
+    input[type="file"] { font-size: 0.9rem; }
+    .row { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; }
+    #status {
+      margin-top: 0.75rem;
+      font-size: 0.9rem;
+      min-height: 1.2rem;
+    }
+    #status.error { color: var(--danger); }
+    #status.ok { color: #15803d; }
+    #preview {
+      display: none;
+      width: 100%;
+      max-height: 340px;
+      background: #000;
+      border-radius: 8px;
+      margin-top: 0.75rem;
+    }
+    .rec-dot {
+      display: inline-block;
+      width: 10px; height: 10px;
+      border-radius: 50%;
+      background: var(--danger);
+      animation: blink 1s infinite;
+      margin-right: 0.4rem;
+    }
+    @keyframes blink { 50% { opacity: 0.2; } }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+    th, td {
+      text-align: left;
+      padding: 0.5rem 0.6rem;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+    tr.session { cursor: pointer; }
+    tr.session:hover { background: #eef4ff; }
+    tr.session.playing { background: #dbeafe; }
+    .empty { color: var(--muted); font-style: italic; }
+    #player {
+      display: none;
+      width: 100%;
+      max-height: 400px;
+      background: #000;
+      border-radius: 8px;
+      margin-bottom: 0.75rem;
+    }
+    #player-title { font-size: 0.9rem; color: var(--muted); margin: 0 0 0.5rem; }
+  </style>
+</head>
+<body>
+  <div class="disclaimer" role="alert">
+    <strong>&#9888;&#65039; Consent &amp; Legality Notice</strong>
+    Recording calls or meetings without consent may be illegal in some jurisdictions.
+    You are solely responsible for obtaining consent from all parties before recording.
+  </div>
+
+  <main>
+    <h1>Interview Coach</h1>
+    <p class="subtitle">Phase 1 &mdash; upload, record, and review your interview sessions.</p>
+
+    <section>
+      <h2>Upload a recording</h2>
+      <div class="row">
+        <input type="file" id="file-input"
+               accept=".mp4,.mov,.webm,.m4a,.mp3,.wav,video/*,audio/*">
+        <button id="upload-btn">Upload</button>
+      </div>
+      <div id="status"></div>
+    </section>
+
+    <section>
+      <h2>Record in browser</h2>
+      <div class="row">
+        <button id="record-btn">&#9210; Start recording</button>
+        <span id="rec-indicator" style="display:none"><span class="rec-dot"></span>Recording&hellip;</span>
+      </div>
+      <video id="preview" muted playsinline></video>
+    </section>
+
+    <section>
+      <h2>Past sessions</h2>
+      <p id="player-title"></p>
+      <video id="player" controls playsinline></video>
+      <div id="sessions"></div>
+    </section>
+  </main>
+
+  <script>
+    const statusEl = document.getElementById('status');
+
+    function setStatus(msg, kind) {
+      statusEl.textContent = msg;
+      statusEl.className = kind || '';
+    }
+
+    function formatDuration(seconds) {
+      if (seconds == null) return '—';
+      const s = Math.round(seconds);
+      const m = Math.floor(s / 60);
+      return m + ':' + String(s % 60).padStart(2, '0');
+    }
+
+    function formatDate(iso) {
+      const d = new Date(iso);
+      return isNaN(d) ? iso : d.toLocaleString();
+    }
+
+    async function uploadFile(file) {
+      if (!file) { setStatus('Choose a file first.', 'error'); return; }
+      if (file.size > 2 * 1024 * 1024 * 1024) {
+        setStatus('File too large (limit is 2 GB).', 'error');
+        return;
+      }
+      setStatus('Uploading ' + file.name + '…');
+      const form = new FormData();
+      form.append('file', file, file.name);
+      try {
+        const res = await fetch('/api/upload', { method: 'POST', body: form });
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.detail || ('Upload failed (HTTP ' + res.status + ')'));
+        }
+        setStatus('Uploaded ' + file.name, 'ok');
+        await loadSessions();
+      } catch (err) {
+        setStatus(err.message, 'error');
+      }
+    }
+
+    document.getElementById('upload-btn').addEventListener('click', () => {
+      uploadFile(document.getElementById('file-input').files[0]);
+    });
+
+    // --- In-browser recording -------------------------------------------
+    const recordBtn = document.getElementById('record-btn');
+    const recIndicator = document.getElementById('rec-indicator');
+    const preview = document.getElementById('preview');
+    let recorder = null;
+    let stream = null;
+
+    recordBtn.addEventListener('click', async () => {
+      if (recorder && recorder.state === 'recording') {
+        recorder.stop();
+        return;
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      } catch (err) {
+        setStatus('Could not access camera/microphone: ' + err.message, 'error');
+        return;
+      }
+      const mimeType = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+        .find(t => MediaRecorder.isTypeSupported(t)) || '';
+      const chunks = [];
+      recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach(t => t.stop());
+        preview.style.display = 'none';
+        preview.srcObject = null;
+        recIndicator.style.display = 'none';
+        recordBtn.textContent = '⏺ Start recording';
+        recordBtn.classList.remove('stop');
+        const blob = new Blob(chunks, { type: 'video/webm' });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        await uploadFile(new File([blob], 'recording-' + stamp + '.webm', { type: 'video/webm' }));
+      };
+      preview.srcObject = stream;
+      preview.style.display = 'block';
+      preview.play();
+      recorder.start();
+      recIndicator.style.display = 'inline';
+      recordBtn.textContent = '⏹ Stop & save';
+      recordBtn.classList.add('stop');
+      setStatus('');
+    });
+
+    // --- Session list & playback ----------------------------------------
+    const sessionsEl = document.getElementById('sessions');
+    const player = document.getElementById('player');
+    const playerTitle = document.getElementById('player-title');
+
+    function playSession(session, rowEl) {
+      document.querySelectorAll('tr.session.playing')
+        .forEach(r => r.classList.remove('playing'));
+      rowEl.classList.add('playing');
+      playerTitle.textContent = 'Now playing: ' + session.original_filename;
+      player.src = '/api/recordings/' + session.id;
+      player.style.display = 'block';
+      player.play().catch(() => {});
+    }
+
+    async function loadSessions() {
+      let sessions;
+      try {
+        const res = await fetch('/api/sessions');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        sessions = await res.json();
+      } catch (err) {
+        sessionsEl.innerHTML = '<p class="empty">Could not load sessions: ' + err.message + '</p>';
+        return;
+      }
+      if (!sessions.length) {
+        sessionsEl.innerHTML = '<p class="empty">No sessions yet. Upload or record one above.</p>';
+        return;
+      }
+      const table = document.createElement('table');
+      table.innerHTML = '<thead><tr><th>Filename</th><th>Uploaded</th><th>Duration</th></tr></thead>';
+      const tbody = document.createElement('tbody');
+      for (const s of sessions) {
+        const tr = document.createElement('tr');
+        tr.className = 'session';
+        for (const value of [s.original_filename, formatDate(s.uploaded_at), formatDuration(s.duration_seconds)]) {
+          const td = document.createElement('td');
+          td.textContent = value;
+          tr.appendChild(td);
+        }
+        tr.addEventListener('click', () => playSession(s, tr));
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      sessionsEl.replaceChildren(table);
+    }
+
+    loadSessions();
+  </script>
+</body>
+</html>

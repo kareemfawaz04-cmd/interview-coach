@@ -1,0 +1,8 @@
+# App
+fastapi>=0.118,<1.0
+uvicorn[standard]>=0.37,<1.0
+python-multipart>=0.0.20,<0.1
+
+# Tests
+pytest>=8.4,<10
+httpx>=0.28,<1.0
