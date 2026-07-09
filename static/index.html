@@ -105,6 +105,33 @@
       margin-bottom: 0.75rem;
     }
     #player-title { font-size: 0.9rem; color: var(--muted); margin: 0 0 0.5rem; }
+    button.analyze {
+      padding: 0.25rem 0.7rem;
+      font-size: 0.85rem;
+      white-space: nowrap;
+    }
+    tr.analysis-row td {
+      background: #f9fafb;
+      padding: 0.9rem 1rem;
+      cursor: default;
+    }
+    .analysis-error { color: var(--danger); font-size: 0.9rem; }
+    .analysis-loading { color: var(--muted); font-size: 0.9rem; }
+    .question-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.75rem 1rem;
+      margin-bottom: 0.75rem;
+    }
+    .question-card h4 { margin: 0 0 0.5rem; font-size: 0.95rem; }
+    .question-card dl { margin: 0; font-size: 0.9rem; }
+    .question-card dt { font-weight: 600; color: var(--muted); margin-top: 0.5rem; }
+    .question-card dd { margin: 0.1rem 0 0; }
+    .question-card ul { margin: 0.1rem 0 0; padding-left: 1.2rem; }
+    details.transcript { font-size: 0.88rem; margin-top: 0.25rem; }
+    details.transcript summary { cursor: pointer; color: var(--muted); }
+    details.transcript p { white-space: pre-wrap; }
   </style>
 </head>
 <body>
@@ -116,7 +143,7 @@
 
   <main>
     <h1>Interview Coach</h1>
-    <p class="subtitle">Phase 1 &mdash; upload, record, and review your interview sessions.</p>
+    <p class="subtitle">Upload or record interview sessions, then get an AI Q&amp;A review per question.</p>
 
     <section>
       <h2>Upload a recording</h2>
@@ -250,6 +277,107 @@
       player.play().catch(() => {});
     }
 
+    // --- Q&A analysis (Phase 2) -----------------------------------------
+
+    function renderAnalysis(container, analysis) {
+      container.replaceChildren();
+      if (!analysis.questions.length) {
+        const p = document.createElement('p');
+        p.className = 'empty';
+        p.textContent = 'No interview questions were identified in this recording.';
+        container.appendChild(p);
+      }
+      analysis.questions.forEach((q, i) => {
+        const card = document.createElement('div');
+        card.className = 'question-card';
+        const h = document.createElement('h4');
+        h.textContent = 'Q' + (i + 1) + ': ' + (q.question || '(question not captured)');
+        card.appendChild(h);
+        const dl = document.createElement('dl');
+        for (const [label, key] of [
+          ['How you answered', 'answer_summary'],
+          ['What went well', 'went_well'],
+          ['What was weak', 'weaknesses'],
+          ['What a stronger answer looks like', 'better_answer'],
+        ]) {
+          if (!q[key]) continue;
+          const dt = document.createElement('dt');
+          dt.textContent = label;
+          const dd = document.createElement('dd');
+          dd.textContent = q[key];
+          dl.append(dt, dd);
+        }
+        if (Array.isArray(q.improvement_tips) && q.improvement_tips.length) {
+          const dt = document.createElement('dt');
+          dt.textContent = 'How to improve';
+          const dd = document.createElement('dd');
+          const ul = document.createElement('ul');
+          for (const tip of q.improvement_tips) {
+            const li = document.createElement('li');
+            li.textContent = tip;
+            ul.appendChild(li);
+          }
+          dd.appendChild(ul);
+          dl.append(dt, dd);
+        }
+        card.appendChild(dl);
+        container.appendChild(card);
+      });
+      if (analysis.transcript) {
+        const details = document.createElement('details');
+        details.className = 'transcript';
+        const summary = document.createElement('summary');
+        summary.textContent = 'Show full transcript';
+        const p = document.createElement('p');
+        p.textContent = analysis.transcript;
+        details.append(summary, p);
+        container.appendChild(details);
+      }
+    }
+
+    async function analyzeSession(session, sessionRow, btn) {
+      let detailRow = sessionRow.nextElementSibling;
+      if (!detailRow || !detailRow.classList.contains('analysis-row')) {
+        detailRow = document.createElement('tr');
+        detailRow.className = 'analysis-row';
+        const td = document.createElement('td');
+        td.colSpan = sessionRow.children.length;
+        detailRow.appendChild(td);
+        sessionRow.after(detailRow);
+      }
+      const cell = detailRow.firstElementChild;
+      btn.disabled = true;
+      btn.textContent = 'Analyzing…';
+      cell.innerHTML = '<p class="analysis-loading">Transcribing and analyzing — this can take a few minutes for long recordings…</p>';
+      try {
+        // Reuse a stored analysis if one exists; a second click ("Re-analyze")
+        // forces a fresh run.
+        let res = null;
+        if (!btn.dataset.loaded) {
+          res = await fetch('/api/sessions/' + session.id + '/analysis');
+        }
+        if (!res || res.status === 404) {
+          res = await fetch('/api/sessions/' + session.id + '/analyze', { method: 'POST' });
+        }
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.detail || ('Analysis failed (HTTP ' + res.status + ')'));
+        }
+        renderAnalysis(cell, await res.json());
+        btn.dataset.loaded = '1';
+        btn.textContent = 'Re-analyze';
+      } catch (err) {
+        cell.innerHTML = '';
+        const p = document.createElement('p');
+        p.className = 'analysis-error';
+        p.textContent = err.message;
+        cell.appendChild(p);
+        btn.textContent = 'Analyze';
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     async function loadSessions() {
       let sessions;
       try {
@@ -265,7 +393,7 @@
         return;
       }
       const table = document.createElement('table');
-      table.innerHTML = '<thead><tr><th>Filename</th><th>Uploaded</th><th>Duration</th></tr></thead>';
+      table.innerHTML = '<thead><tr><th>Filename</th><th>Uploaded</th><th>Duration</th><th></th></tr></thead>';
       const tbody = document.createElement('tbody');
       for (const s of sessions) {
         const tr = document.createElement('tr');
@@ -275,6 +403,16 @@
           td.textContent = value;
           tr.appendChild(td);
         }
+        const actionTd = document.createElement('td');
+        const analyzeBtn = document.createElement('button');
+        analyzeBtn.className = 'analyze';
+        analyzeBtn.textContent = 'Analyze';
+        analyzeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          analyzeSession(s, tr, analyzeBtn);
+        });
+        actionTd.appendChild(analyzeBtn);
+        tr.appendChild(actionTd);
         tr.addEventListener('click', () => playSession(s, tr));
         tbody.appendChild(tr);
       }

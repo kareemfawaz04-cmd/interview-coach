@@ -1,9 +1,12 @@
-"""interview-coach — Phase 1: upload / record / store / list / playback.
+"""interview-coach — Phases 1–2: upload/record/store/list/playback + Q&A analysis.
 
 Local-only, single-user FastAPI app. Recordings are stored on disk under
 storage/recordings/ and metadata is kept in a local SQLite database.
+Transcription runs locally (faster-whisper); the Q&A review uses the
+Anthropic Claude API (requires ANTHROPIC_API_KEY).
 """
 
+import json
 import os
 import re
 import sqlite3
@@ -48,6 +51,17 @@ def init_storage() -> None:
                 uploaded_at TEXT NOT NULL,
                 file_type TEXT NOT NULL,
                 duration_seconds REAL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS analyses (
+                session_id TEXT PRIMARY KEY
+                    REFERENCES sessions(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                transcript TEXT NOT NULL,
+                questions_json TEXT NOT NULL
             )
             """
         )
@@ -176,3 +190,177 @@ def get_recording(session_id: str) -> FileResponse:
     if row is None or not Path(row["stored_path"]).is_file():
         raise HTTPException(status_code=404, detail="Recording not found.")
     return FileResponse(row["stored_path"], media_type=row["file_type"])
+
+
+# --- Phase 2: transcription + Q&A analysis ---------------------------------
+
+WHISPER_MODEL_SIZE = os.environ.get("INTERVIEW_COACH_WHISPER_MODEL", "base")
+CLAUDE_MODEL = os.environ.get("INTERVIEW_COACH_CLAUDE_MODEL", "claude-sonnet-5")
+
+_whisper_model = None
+
+ANALYSIS_SYSTEM_PROMPT = """\
+You are an experienced interview coach reviewing the transcript of a recorded
+interview. The transcript has no speaker labels; infer from context which
+parts are the interviewer's questions and which are the candidate's answers.
+
+Respond with ONLY a JSON object (no markdown fences, no commentary) with this
+exact shape:
+{
+  "questions": [
+    {
+      "question": "what the interviewer asked, paraphrased or quoted",
+      "answer_summary": "brief summary of how the candidate answered",
+      "went_well": "what the candidate did well in this answer",
+      "weaknesses": "what was weak, wrong, or missing in this answer",
+      "better_answer": "what a strong answer would have said instead",
+      "improvement_tips": ["concrete, actionable tip", "..."]
+    }
+  ]
+}
+
+Cover every interviewer question you can identify, in order. If the
+transcript contains no identifiable interview questions, return
+{"questions": []}."""
+
+
+def transcribe_recording(path: Path) -> str:
+    """Transcribe a stored recording locally with faster-whisper.
+
+    The model is loaded lazily on first use and cached for the process
+    lifetime. Tests monkeypatch this function to avoid the model download.
+    """
+    global _whisper_model
+    from faster_whisper import WhisperModel
+
+    if _whisper_model is None:
+        _whisper_model = WhisperModel(
+            WHISPER_MODEL_SIZE, device="cpu", compute_type="int8"
+        )
+    segments, _info = _whisper_model.transcribe(str(path))
+    return " ".join(seg.text.strip() for seg in segments).strip()
+
+
+def extract_json(text: str) -> dict:
+    """Parse a JSON object out of an LLM reply, tolerating markdown fences."""
+    text = text.strip()
+    fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
+    if fence:
+        text = fence.group(1)
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("No JSON object found in model reply.")
+    return json.loads(text[start : end + 1])
+
+
+def analyze_transcript(transcript: str) -> list[dict]:
+    """Send the transcript to the Claude API; return the per-question review.
+
+    Tests monkeypatch this function to avoid real API calls.
+    """
+    import anthropic
+
+    client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from env
+    response = client.messages.create(
+        model=CLAUDE_MODEL,
+        max_tokens=8000,
+        system=ANALYSIS_SYSTEM_PROMPT,
+        messages=[
+            {
+                "role": "user",
+                "content": f"Here is the interview transcript:\n\n{transcript}",
+            }
+        ],
+    )
+    reply = "".join(
+        block.text for block in response.content if block.type == "text"
+    )
+    parsed = extract_json(reply)
+    questions = parsed.get("questions")
+    if not isinstance(questions, list):
+        raise ValueError("Model reply did not contain a 'questions' list.")
+    return questions
+
+
+def analysis_to_dict(row: sqlite3.Row) -> dict:
+    return {
+        "session_id": row["session_id"],
+        "created_at": row["created_at"],
+        "transcript": row["transcript"],
+        "questions": json.loads(row["questions_json"]),
+    }
+
+
+@app.post("/api/sessions/{session_id}/analyze")
+def analyze_session(session_id: str) -> dict:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+    if row is None or not Path(row["stored_path"]).is_file():
+        raise HTTPException(status_code=404, detail="Recording not found.")
+
+    # Fail fast before spending minutes on transcription.
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise HTTPException(
+            status_code=500,
+            detail="ANTHROPIC_API_KEY is not set. The Q&A analysis step uses "
+            "the Anthropic Claude API — export ANTHROPIC_API_KEY and restart "
+            "the server to enable analysis.",
+        )
+
+    try:
+        transcript = transcribe_recording(Path(row["stored_path"]))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Transcription failed: {exc}"
+        ) from exc
+    if not transcript:
+        raise HTTPException(
+            status_code=422,
+            detail="No speech could be transcribed from this recording.",
+        )
+
+    try:
+        questions = analyze_transcript(transcript)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Analysis failed: {exc}"
+        ) from exc
+
+    record = {
+        "session_id": session_id,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "transcript": transcript,
+        "questions_json": json.dumps(questions),
+    }
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO analyses VALUES "
+            "(:session_id, :created_at, :transcript, :questions_json)",
+            record,
+        )
+
+    return {
+        "session_id": session_id,
+        "created_at": record["created_at"],
+        "transcript": transcript,
+        "questions": questions,
+    }
+
+
+@app.get("/api/sessions/{session_id}/analysis")
+def get_analysis(session_id: str) -> dict:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM analyses WHERE session_id = ?", (session_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=404, detail="No analysis found for this session."
+        )
+    return analysis_to_dict(row)
