@@ -110,7 +110,8 @@
       font-size: 0.85rem;
       white-space: nowrap;
     }
-    tr.analysis-row td {
+    button.analyze + button.analyze { margin-left: 0.4rem; }
+    tr.detail-row td {
       background: #f9fafb;
       padding: 0.9rem 1rem;
       cursor: default;
@@ -132,6 +133,26 @@
     details.transcript { font-size: 0.88rem; margin-top: 0.25rem; }
     details.transcript summary { cursor: pointer; color: var(--muted); }
     details.transcript p { white-space: pre-wrap; }
+    .voice-stats { display: flex; gap: 0.6rem; flex-wrap: wrap; margin-bottom: 0.75rem; }
+    .voice-stat {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.4rem 0.8rem;
+      font-size: 0.85rem;
+    }
+    .voice-stat b { display: block; font-size: 1.05rem; }
+    .voice-narrative { font-size: 0.92rem; white-space: pre-wrap; margin: 0 0 0.75rem; }
+    .moment {
+      border-left: 3px solid var(--border);
+      padding: 0.3rem 0.8rem;
+      margin: 0 0 0.6rem;
+      font-size: 0.9rem;
+    }
+    .moment.helped { border-left-color: #15803d; }
+    .moment.hurt { border-left-color: var(--danger); }
+    .moment .stamp { font-weight: 600; margin-right: 0.4rem; }
+    .moment .fix { color: var(--muted); }
   </style>
 </head>
 <body>
@@ -143,7 +164,7 @@
 
   <main>
     <h1>Interview Coach</h1>
-    <p class="subtitle">Upload or record interview sessions, then get an AI Q&amp;A review per question.</p>
+    <p class="subtitle">Upload or record interview sessions, then get an AI Q&amp;A review per question and voice &amp; tone feedback.</p>
 
     <section>
       <h2>Upload a recording</h2>
@@ -335,16 +356,25 @@
       }
     }
 
-    async function analyzeSession(session, sessionRow, btn) {
-      let detailRow = sessionRow.nextElementSibling;
-      if (!detailRow || !detailRow.classList.contains('analysis-row')) {
-        detailRow = document.createElement('tr');
-        detailRow.className = 'analysis-row';
-        const td = document.createElement('td');
-        td.colSpan = sessionRow.children.length;
-        detailRow.appendChild(td);
-        sessionRow.after(detailRow);
+    // Each session row can have inline detail rows below it (Q&A analysis,
+    // voice analysis). Find this session's row of the given kind, or create it.
+    function ensureDetailRow(sessionRow, kind) {
+      let el = sessionRow.nextElementSibling;
+      while (el && el.classList.contains('detail-row')) {
+        if (el.classList.contains(kind)) return el;
+        el = el.nextElementSibling;
       }
+      const row = document.createElement('tr');
+      row.className = 'detail-row ' + kind;
+      const td = document.createElement('td');
+      td.colSpan = sessionRow.children.length;
+      row.appendChild(td);
+      sessionRow.after(row);
+      return row;
+    }
+
+    async function analyzeSession(session, sessionRow, btn) {
+      const detailRow = ensureDetailRow(sessionRow, 'analysis-row');
       const cell = detailRow.firstElementChild;
       btn.disabled = true;
       btn.textContent = 'Analyzing…';
@@ -373,6 +403,121 @@
         p.textContent = err.message;
         cell.appendChild(p);
         btn.textContent = 'Analyze';
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    // --- Voice & tone analysis (Phase 3) ----------------------------------
+
+    function formatTimestamp(seconds) {
+      const s = Math.round(seconds);
+      return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+
+    function renderVoiceAnalysis(container, data) {
+      container.replaceChildren();
+      const m = data.metrics || {};
+
+      const stats = document.createElement('div');
+      stats.className = 'voice-stats';
+      const fillerCounts = (m.filler_words && m.filler_words.counts) || {};
+      const topFillers = Object.entries(fillerCounts).slice(0, 3)
+        .map(([w, n]) => '“' + w + '” ×' + n).join(', ');
+      const pauseItems = (m.pauses && m.pauses.items) || [];
+      const longestPause = pauseItems.length
+        ? Math.max(...pauseItems.map(p => p.duration_seconds)) : null;
+      for (const [label, value, extra] of [
+        ['Pace', m.pace && m.pace.overall_wpm != null ? m.pace.overall_wpm + ' wpm' : '—', ''],
+        ['Long pauses (>' + ((m.pauses && m.pauses.threshold_seconds) || 1.5) + 's)',
+          m.pauses ? m.pauses.count : '—',
+          longestPause != null ? 'longest ' + longestPause + 's' : ''],
+        ['Filler words', m.filler_words ? m.filler_words.total : '—', topFillers],
+        ['Energy variation', m.energy && m.energy.variation_coefficient != null
+          ? m.energy.variation_coefficient : '—', 'RMS coeff. of variation'],
+      ]) {
+        const stat = document.createElement('div');
+        stat.className = 'voice-stat';
+        const b = document.createElement('b');
+        b.textContent = value;
+        stat.appendChild(b);
+        stat.appendChild(document.createTextNode(label + (extra ? ' · ' + extra : '')));
+        stats.appendChild(stat);
+      }
+      container.appendChild(stats);
+
+      if (data.narrative) {
+        const p = document.createElement('p');
+        p.className = 'voice-narrative';
+        p.textContent = data.narrative;
+        container.appendChild(p);
+      }
+
+      for (const moment of data.moments || []) {
+        const div = document.createElement('div');
+        div.className = 'moment ' + (moment.kind === 'helped' ? 'helped' : 'hurt');
+        const stamp = document.createElement('span');
+        stamp.className = 'stamp';
+        stamp.textContent = moment.timestamp || '';
+        div.appendChild(stamp);
+        div.appendChild(document.createTextNode(moment.observation || ''));
+        if (moment.fix) {
+          const fix = document.createElement('div');
+          fix.className = 'fix';
+          fix.textContent = 'Fix: ' + moment.fix;
+          div.appendChild(fix);
+        }
+        container.appendChild(div);
+      }
+
+      if (pauseItems.length) {
+        const details = document.createElement('details');
+        details.className = 'transcript';
+        const summary = document.createElement('summary');
+        summary.textContent = 'Show long pauses';
+        details.appendChild(summary);
+        const ul = document.createElement('ul');
+        for (const p of pauseItems) {
+          const li = document.createElement('li');
+          li.textContent = formatTimestamp(p.start) + '–' +
+            formatTimestamp(p.end) + ' (' + p.duration_seconds + 's)';
+          ul.appendChild(li);
+        }
+        details.appendChild(ul);
+        container.appendChild(details);
+      }
+    }
+
+    async function analyzeVoice(session, sessionRow, btn) {
+      const detailRow = ensureDetailRow(sessionRow, 'voice-row');
+      const cell = detailRow.firstElementChild;
+      btn.disabled = true;
+      btn.textContent = 'Analyzing…';
+      cell.innerHTML = '<p class="analysis-loading">Transcribing and analyzing voice &amp; tone — this can take a few minutes for long recordings…</p>';
+      try {
+        // Reuse a stored voice analysis if one exists; a second click
+        // ("Re-analyze") forces a fresh run.
+        let res = null;
+        if (!btn.dataset.loaded) {
+          res = await fetch('/api/sessions/' + session.id + '/voice-analysis');
+        }
+        if (!res || res.status === 404) {
+          res = await fetch('/api/sessions/' + session.id + '/analyze-voice', { method: 'POST' });
+        }
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.detail || ('Voice analysis failed (HTTP ' + res.status + ')'));
+        }
+        renderVoiceAnalysis(cell, await res.json());
+        btn.dataset.loaded = '1';
+        btn.textContent = 'Re-analyze Voice & Tone';
+      } catch (err) {
+        cell.innerHTML = '';
+        const p = document.createElement('p');
+        p.className = 'analysis-error';
+        p.textContent = err.message;
+        cell.appendChild(p);
+        btn.textContent = 'Analyze Voice & Tone';
       } finally {
         btn.disabled = false;
       }
@@ -411,7 +556,14 @@
           e.stopPropagation();
           analyzeSession(s, tr, analyzeBtn);
         });
-        actionTd.appendChild(analyzeBtn);
+        const voiceBtn = document.createElement('button');
+        voiceBtn.className = 'analyze';
+        voiceBtn.textContent = 'Analyze Voice & Tone';
+        voiceBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          analyzeVoice(s, tr, voiceBtn);
+        });
+        actionTd.append(analyzeBtn, voiceBtn);
         tr.appendChild(actionTd);
         tr.addEventListener('click', () => playSession(s, tr));
         tbody.appendChild(tr);

@@ -1,9 +1,12 @@
-"""interview-coach — Phases 1–2: upload/record/store/list/playback + Q&A analysis.
+"""interview-coach — Phases 1–3: upload/record/playback + Q&A analysis
++ voice & tone analysis.
 
 Local-only, single-user FastAPI app. Recordings are stored on disk under
 storage/recordings/ and metadata is kept in a local SQLite database.
-Transcription runs locally (faster-whisper); the Q&A review uses the
-Anthropic Claude API (requires ANTHROPIC_API_KEY).
+Transcription and voice signal processing (pace, pauses, filler words,
+energy) run locally (faster-whisper + numpy); the Q&A review and the
+voice-narrative steps use the Anthropic Claude API (requires
+ANTHROPIC_API_KEY) — text/metrics only, never audio.
 """
 
 import json
@@ -62,6 +65,17 @@ def init_storage() -> None:
                 created_at TEXT NOT NULL,
                 transcript TEXT NOT NULL,
                 questions_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS voice_analyses (
+                session_id TEXT PRIMARY KEY
+                    REFERENCES sessions(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                narrative_json TEXT NOT NULL
             )
             """
         )
@@ -224,12 +238,8 @@ transcript contains no identifiable interview questions, return
 {"questions": []}."""
 
 
-def transcribe_recording(path: Path) -> str:
-    """Transcribe a stored recording locally with faster-whisper.
-
-    The model is loaded lazily on first use and cached for the process
-    lifetime. Tests monkeypatch this function to avoid the model download.
-    """
+def _get_whisper_model():
+    """Lazily load and cache the faster-whisper model for the process."""
     global _whisper_model
     from faster_whisper import WhisperModel
 
@@ -237,7 +247,16 @@ def transcribe_recording(path: Path) -> str:
         _whisper_model = WhisperModel(
             WHISPER_MODEL_SIZE, device="cpu", compute_type="int8"
         )
-    segments, _info = _whisper_model.transcribe(str(path))
+    return _whisper_model
+
+
+def transcribe_recording(path: Path) -> str:
+    """Transcribe a stored recording locally with faster-whisper.
+
+    The model is loaded lazily on first use and cached for the process
+    lifetime. Tests monkeypatch this function to avoid the model download.
+    """
+    segments, _info = _get_whisper_model().transcribe(str(path))
     return " ".join(seg.text.strip() for seg in segments).strip()
 
 
@@ -364,3 +383,347 @@ def get_analysis(session_id: str) -> dict:
             status_code=404, detail="No analysis found for this session."
         )
     return analysis_to_dict(row)
+
+
+# --- Phase 3: voice & tone analysis -----------------------------------------
+#
+# All signal processing is local and free: word timestamps come from the same
+# faster-whisper model, audio samples are decoded with faster-whisper's
+# bundled PyAV decoder (no system ffmpeg, no extra audio libraries), and the
+# metrics are plain numpy math. Only the final interpretive narrative goes to
+# the Claude API — as computed numbers, never audio.
+
+AUDIO_SAMPLE_RATE = 16000
+PAUSE_THRESHOLD_SECONDS = 1.5
+ENERGY_WINDOW_SECONDS = 0.5
+MAX_ENERGY_POINTS = 120
+
+FILLER_WORDS = {
+    "um", "uh", "umm", "uhh", "uhm", "erm", "er", "hmm", "mhm",
+    "like", "basically", "literally", "actually",
+}
+FILLER_PHRASES = [("you", "know"), ("sort", "of"), ("kind", "of"), ("i", "mean")]
+
+VOICE_SYSTEM_PROMPT = """\
+You are an experienced interview coach. You are given objective voice-delivery
+metrics computed from a candidate's recorded interview: speaking pace in words
+per minute (overall and per pause-delimited stretch of speech), long pauses
+(start/end/duration), filler-word counts with timestamps, and an RMS loudness
+timeline showing energy/volume variation. All timestamps are seconds from the
+start of the recording.
+
+Respond with ONLY a JSON object (no markdown fences, no commentary) with this
+exact shape:
+{
+  "narrative": "a few paragraphs, written directly to the candidate, interpreting what the pace, pauses, filler words, and energy patterns likely conveyed to an interviewer (confidence, hesitation, nervousness, flatness, enthusiasm), and how to improve",
+  "moments": [
+    {
+      "timestamp": "M:SS",
+      "kind": "helped" or "hurt",
+      "observation": "what happened in the delivery at this moment and how it likely read to the interviewer",
+      "fix": "one concrete, actionable way to keep or fix it"
+    }
+  ]
+}
+
+Ground every claim in the numbers provided and cite specific moments. Include
+the most notable helped/hurt moments (roughly 3-8), in chronological order."""
+
+
+def transcribe_with_word_timestamps(path: Path) -> list[dict]:
+    """Transcribe locally with per-word timestamps.
+
+    Returns [{"word": str, "start": float, "end": float}, ...] in order.
+    Tests monkeypatch this function to avoid the model download.
+    """
+    segments, _info = _get_whisper_model().transcribe(
+        str(path), word_timestamps=True
+    )
+    words = []
+    for seg in segments:
+        for w in seg.words or []:
+            words.append(
+                {
+                    "word": w.word.strip(),
+                    "start": round(w.start, 3),
+                    "end": round(w.end, 3),
+                }
+            )
+    return words
+
+
+def load_audio_samples(path: Path):
+    """Decode a recording to mono float32 samples at 16 kHz (numpy array).
+
+    Uses faster-whisper's bundled PyAV decoder so every allowed upload format
+    works without system ffmpeg. Tests monkeypatch this function.
+    """
+    from faster_whisper.audio import decode_audio
+
+    return decode_audio(str(path), sampling_rate=AUDIO_SAMPLE_RATE)
+
+
+def _normalize_word(word: str) -> str:
+    return re.sub(r"[^\w']", "", word).lower()
+
+
+def compute_pace_and_pauses(words: list[dict]) -> tuple[dict, dict]:
+    """Words-per-minute (overall + per pause-delimited chunk) and long pauses."""
+    span = words[-1]["end"] - words[0]["start"]
+    pauses = []
+    chunks = []
+    chunk_start = 0
+    for i in range(1, len(words)):
+        gap = words[i]["start"] - words[i - 1]["end"]
+        if gap > PAUSE_THRESHOLD_SECONDS:
+            pauses.append(
+                {
+                    "start": words[i - 1]["end"],
+                    "end": words[i]["start"],
+                    "duration_seconds": round(gap, 2),
+                }
+            )
+            chunks.append(words[chunk_start:i])
+            chunk_start = i
+    chunks.append(words[chunk_start:])
+
+    chunk_dicts = []
+    for chunk in chunks:
+        chunk_span = chunk[-1]["end"] - chunk[0]["start"]
+        chunk_dicts.append(
+            {
+                "start": chunk[0]["start"],
+                "end": chunk[-1]["end"],
+                "words": len(chunk),
+                # WPM over a sub-second chunk is meaningless noise.
+                "wpm": round(len(chunk) / chunk_span * 60)
+                if chunk_span >= 1.0
+                else None,
+            }
+        )
+
+    pace = {
+        "total_words": len(words),
+        "speaking_span_seconds": round(span, 2),
+        "overall_wpm": round(len(words) / span * 60) if span > 0 else None,
+        "chunks": chunk_dicts,
+    }
+    pause_info = {
+        "threshold_seconds": PAUSE_THRESHOLD_SECONDS,
+        "count": len(pauses),
+        "total_seconds": round(sum(p["duration_seconds"] for p in pauses), 2),
+        "items": pauses,
+    }
+    return pace, pause_info
+
+
+def compute_filler_words(words: list[dict]) -> dict:
+    """Count filler words/phrases via keyword matching, with timestamps."""
+    normalized = [_normalize_word(w["word"]) for w in words]
+    counts: dict[str, int] = {}
+    occurrences = []
+    used = [False] * len(words)  # a word consumed by a phrase isn't recounted
+
+    for i in range(len(words) - 1):
+        for phrase in FILLER_PHRASES:
+            if (normalized[i], normalized[i + 1]) == phrase and not used[i]:
+                label = " ".join(phrase)
+                counts[label] = counts.get(label, 0) + 1
+                occurrences.append({"word": label, "time": words[i]["start"]})
+                used[i] = used[i + 1] = True
+
+    for i, norm in enumerate(normalized):
+        if norm in FILLER_WORDS and not used[i]:
+            counts[norm] = counts.get(norm, 0) + 1
+            occurrences.append({"word": norm, "time": words[i]["start"]})
+
+    occurrences.sort(key=lambda o: o["time"])
+    span_minutes = (words[-1]["end"] - words[0]["start"]) / 60 if words else 0
+    total = len(occurrences)
+    return {
+        "total": total,
+        "per_minute": round(total / span_minutes, 1) if span_minutes > 0 else None,
+        "counts": dict(sorted(counts.items(), key=lambda kv: -kv[1])),
+        "occurrences": occurrences,
+    }
+
+
+def compute_energy(samples, sample_rate: int) -> dict:
+    """RMS loudness over time: variation summary + a bounded timeline."""
+    import numpy as np
+
+    samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+    window = max(1, int(sample_rate * ENERGY_WINDOW_SECONDS))
+    n_windows = max(1, samples.size // window)
+    frames = samples[: n_windows * window].reshape(n_windows, -1)
+    rms = np.sqrt(np.mean(np.square(frames), axis=1))
+    times = (np.arange(n_windows) + 0.5) * (frames.shape[1] / sample_rate)
+
+    # Keep the timeline sent to the LLM (and stored) a bounded size.
+    if n_windows > MAX_ENERGY_POINTS:
+        factor = -(-n_windows // MAX_ENERGY_POINTS)  # ceil division
+        pad = (-n_windows) % factor
+        rms_groups = np.pad(rms, (0, pad), mode="edge").reshape(-1, factor)
+        time_groups = np.pad(times, (0, pad), mode="edge").reshape(-1, factor)
+        rms, times = rms_groups.mean(axis=1), time_groups.mean(axis=1)
+
+    mean = float(rms.mean())
+    quietest, loudest = int(rms.argmin()), int(rms.argmax())
+    return {
+        "rms_mean": round(mean, 4),
+        "rms_std": round(float(rms.std()), 4),
+        "variation_coefficient": round(float(rms.std()) / mean, 3) if mean > 0 else None,
+        "quietest": {"time": round(float(times[quietest]), 1), "rms": round(float(rms[quietest]), 4)},
+        "loudest": {"time": round(float(times[loudest]), 1), "rms": round(float(rms[loudest]), 4)},
+        "timeline": [
+            {"time": round(float(t), 1), "rms": round(float(r), 4)}
+            for t, r in zip(times, rms)
+        ],
+    }
+
+
+def compute_voice_metrics(
+    words: list[dict], samples, sample_rate: int, duration_seconds: float | None
+) -> dict:
+    """Derive all local voice metrics from word timestamps + audio samples."""
+    pace, pauses = compute_pace_and_pauses(words)
+    return {
+        "duration_seconds": duration_seconds,
+        "pace": pace,
+        "pauses": pauses,
+        "filler_words": compute_filler_words(words),
+        "energy": compute_energy(samples, sample_rate),
+    }
+
+
+def analyze_voice_metrics(metrics: dict) -> dict:
+    """Send computed metrics (never audio) to the Claude API; return the
+    interpretive narrative + timestamped moments.
+
+    Tests monkeypatch this function to avoid real API calls.
+    """
+    import anthropic
+
+    client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from env
+    response = client.messages.create(
+        model=CLAUDE_MODEL,
+        max_tokens=8000,
+        system=VOICE_SYSTEM_PROMPT,
+        messages=[
+            {
+                "role": "user",
+                "content": "Here are the computed voice metrics:\n\n"
+                + json.dumps(metrics, indent=2),
+            }
+        ],
+    )
+    reply = "".join(
+        block.text for block in response.content if block.type == "text"
+    )
+    parsed = extract_json(reply)
+    if not isinstance(parsed.get("narrative"), str) or not parsed["narrative"]:
+        raise ValueError("Model reply did not contain a 'narrative' string.")
+    moments = parsed.get("moments")
+    return {
+        "narrative": parsed["narrative"],
+        "moments": moments if isinstance(moments, list) else [],
+    }
+
+
+def voice_analysis_to_dict(row: sqlite3.Row) -> dict:
+    narrative = json.loads(row["narrative_json"])
+    return {
+        "session_id": row["session_id"],
+        "created_at": row["created_at"],
+        "metrics": json.loads(row["metrics_json"]),
+        "narrative": narrative["narrative"],
+        "moments": narrative["moments"],
+    }
+
+
+@app.post("/api/sessions/{session_id}/analyze-voice")
+def analyze_session_voice(session_id: str) -> dict:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+    if row is None or not Path(row["stored_path"]).is_file():
+        raise HTTPException(status_code=404, detail="Recording not found.")
+
+    # Fail fast before spending minutes on transcription.
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise HTTPException(
+            status_code=500,
+            detail="ANTHROPIC_API_KEY is not set. The voice & tone narrative "
+            "uses the Anthropic Claude API — export ANTHROPIC_API_KEY and "
+            "restart the server to enable voice analysis.",
+        )
+
+    path = Path(row["stored_path"])
+    try:
+        words = transcribe_with_word_timestamps(path)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Transcription failed: {exc}"
+        ) from exc
+    if not words:
+        raise HTTPException(
+            status_code=422,
+            detail="No speech could be transcribed from this recording.",
+        )
+
+    try:
+        samples = load_audio_samples(path)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Audio decoding failed: {exc}"
+        ) from exc
+
+    metrics = compute_voice_metrics(
+        words, samples, AUDIO_SAMPLE_RATE, row["duration_seconds"]
+    )
+
+    try:
+        narrative = analyze_voice_metrics(metrics)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Voice analysis failed: {exc}"
+        ) from exc
+
+    record = {
+        "session_id": session_id,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "metrics_json": json.dumps(metrics),
+        "narrative_json": json.dumps(narrative),
+    }
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO voice_analyses VALUES "
+            "(:session_id, :created_at, :metrics_json, :narrative_json)",
+            record,
+        )
+
+    return {
+        "session_id": session_id,
+        "created_at": record["created_at"],
+        "metrics": metrics,
+        "narrative": narrative["narrative"],
+        "moments": narrative["moments"],
+    }
+
+
+@app.get("/api/sessions/{session_id}/voice-analysis")
+def get_voice_analysis(session_id: str) -> dict:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM voice_analyses WHERE session_id = ?", (session_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=404, detail="No voice analysis found for this session."
+        )
+    return voice_analysis_to_dict(row)

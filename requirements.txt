@@ -7,6 +7,11 @@ python-multipart>=0.0.20,<0.1
 faster-whisper>=1.1,<2.0
 anthropic>=0.69,<1.0
 
+# Phase 3 — voice & tone signal processing (local). numpy is already pulled in
+# by faster-whisper; pinned explicitly because main.py now uses it directly.
+# Audio decoding reuses faster-whisper's bundled PyAV — no librosa/soundfile.
+numpy>=1.26,<3.0
+
 # Tests
 pytest>=8.4,<10
 httpx>=0.28,<1.0
