@@ -1,4 +1,5 @@
 # Recordings and personal data — never commit
+.env
 storage/recordings/*
 !storage/recordings/.gitkeep
 storage/*.db
