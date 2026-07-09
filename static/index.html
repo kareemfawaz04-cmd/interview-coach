@@ -4,77 +4,209 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Interview Coach</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%234f46e5'/><rect x='24' y='10' width='16' height='30' rx='8' fill='%23fff'/><path d='M16 32a16 16 0 0 0 32 0' fill='none' stroke='%23fff' stroke-width='5' stroke-linecap='round'/><line x1='32' y1='48' x2='32' y2='56' stroke='%23fff' stroke-width='5' stroke-linecap='round'/></svg>">
   <style>
     :root {
-      --bg: #f6f7f9;
+      --bg: #f3f5f9;
       --card: #ffffff;
-      --text: #1c2733;
-      --muted: #5b6b7b;
+      --text: #17233b;
+      --muted: #61708b;
       --accent: #2563eb;
-      --accent-dark: #1d4ed8;
-      --danger: #b91c1c;
-      --border: #dde3ea;
+      --accent-dark: #1e50c8;
+      --accent-soft: #edf3ff;
+      --danger: #dc2626;
+      --danger-soft: #fef2f2;
+      --success: #15803d;
+      --success-soft: #f0fdf4;
+      --warn: #b45309;
+      --border: #e3e8f0;
+      --purple-1: #7c3aed;
+      --purple-2: #4f46e5;
+      --shadow-card: 0 1px 2px rgba(23, 35, 59, .04), 0 10px 30px -18px rgba(23, 35, 59, .25);
+      --shadow-btn: 0 1px 2px rgba(23, 35, 59, .18);
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      background: var(--bg);
+      font-family: "Inter", "SF Pro Text", "Segoe UI Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background:
+        radial-gradient(60rem 24rem at 85% -8rem, rgba(79, 70, 229, .08), transparent 60%),
+        radial-gradient(50rem 20rem at 0% -6rem, rgba(37, 99, 235, .07), transparent 55%),
+        var(--bg);
       color: var(--text);
-      line-height: 1.5;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
     }
-    .disclaimer {
-      background: #fef3c7;
-      border-bottom: 2px solid #f59e0b;
-      color: #78350f;
-      padding: 0.75rem 1.5rem;
-      font-size: 0.95rem;
-      text-align: center;
+
+    /* --- Top bar / branding ------------------------------------------- */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(255, 255, 255, .85);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
     }
-    .disclaimer strong { display: block; margin-bottom: 0.15rem; }
-    main {
-      max-width: 900px;
+    .topbar-inner {
+      max-width: 960px;
       margin: 0 auto;
-      padding: 1.5rem;
+      padding: .7rem 1.5rem;
+      display: flex;
+      align-items: center;
+      gap: .8rem;
     }
-    h1 { font-size: 1.6rem; margin: 0.5rem 0 0.25rem; }
-    .subtitle { color: var(--muted); margin: 0 0 1.5rem; }
+    .logo {
+      flex: 0 0 auto;
+      display: inline-flex;
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--purple-1), var(--accent));
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 4px 12px -4px rgba(79, 70, 229, .5);
+    }
+    .logo svg { width: 20px; height: 20px; }
+    .brand { display: flex; flex-direction: column; line-height: 1.25; }
+    .brand-name { font-weight: 700; font-size: 1.05rem; letter-spacing: -.01em; }
+    .brand-tag { font-size: .78rem; color: var(--muted); }
+
+    /* --- Consent / legality disclaimer --------------------------------- */
+    .disclaimer {
+      background: linear-gradient(90deg, #fff8e3, #fef3c7);
+      border-bottom: 1px solid #f2d38b;
+      color: #78350f;
+      padding: .7rem 1.5rem;
+      font-size: .9rem;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      gap: .6rem;
+    }
+    .disclaimer-icon { line-height: 1.5; }
+    .disclaimer-text { max-width: 56rem; }
+    .disclaimer strong {
+      display: block;
+      font-size: .76rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: .07em;
+      color: #92400e;
+      margin-bottom: .1rem;
+    }
+
+    /* --- Page layout ---------------------------------------------------- */
+    main {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 2rem 1.5rem 3.5rem;
+    }
+    .page-head { margin-bottom: 1.75rem; }
+    h1 { font-size: 1.75rem; letter-spacing: -.02em; margin: 0 0 .3rem; }
+    .subtitle { color: var(--muted); margin: 0; max-width: 46rem; font-size: .97rem; }
+
     section {
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 1.25rem 1.5rem;
-      margin-bottom: 1.25rem;
+      border-radius: 16px;
+      padding: 1.4rem 1.6rem;
+      margin-bottom: 1.4rem;
+      box-shadow: var(--shadow-card);
     }
-    h2 { font-size: 1.1rem; margin: 0 0 0.75rem; }
+    .card-head {
+      display: flex;
+      gap: .85rem;
+      align-items: flex-start;
+      margin-bottom: 1.1rem;
+    }
+    .card-icon {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .card-icon.red { background: var(--danger-soft); color: var(--danger); }
+    .card-icon.violet { background: #f3f0ff; color: var(--purple-2); }
+    .card-icon svg { width: 20px; height: 20px; }
+    h2 { font-size: 1.08rem; margin: 0; letter-spacing: -.01em; }
+    .card-desc { margin: .1rem 0 0; font-size: .86rem; color: var(--muted); }
+
+    /* --- Buttons --------------------------------------------------------- */
     button {
       background: var(--accent);
       color: #fff;
       border: none;
-      border-radius: 6px;
-      padding: 0.5rem 1.1rem;
-      font-size: 0.95rem;
+      border-radius: 9px;
+      padding: .55rem 1.2rem;
+      font: inherit;
+      font-size: .92rem;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: var(--shadow-btn);
+      transition: background .15s, transform .1s, box-shadow .15s;
+    }
+    button:hover:not(:disabled) { background: var(--accent-dark); transform: translateY(-1px); }
+    button:active:not(:disabled) { transform: translateY(0); }
+    button:disabled { opacity: .55; cursor: not-allowed; box-shadow: none; }
+    button.stop { background: var(--danger); }
+    button.stop:hover:not(:disabled) { background: #b91c1c; }
+
+    /* --- Upload form ------------------------------------------------------ */
+    .row { display: flex; gap: .8rem; align-items: center; flex-wrap: wrap; }
+    input[type="file"] {
+      flex: 1 1 16rem;
+      font-size: .88rem;
+      color: var(--muted);
+      padding: .55rem .6rem;
+      border: 1.5px dashed #c6d0e0;
+      border-radius: 10px;
+      background: #f8fafd;
+      transition: border-color .15s, background .15s;
+    }
+    input[type="file"]:hover { border-color: var(--accent); background: var(--accent-soft); }
+    input[type="file"]::file-selector-button {
+      background: #fff;
+      color: var(--accent);
+      border: 1px solid #c9d7f5;
+      border-radius: 7px;
+      padding: .35rem .8rem;
+      margin-right: .8rem;
+      font: inherit;
+      font-size: .85rem;
+      font-weight: 600;
       cursor: pointer;
     }
-    button:hover:not(:disabled) { background: var(--accent-dark); }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    button.stop { background: var(--danger); }
-    input[type="file"] { font-size: 0.9rem; }
-    .row { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; }
     #status {
-      margin-top: 0.75rem;
-      font-size: 0.9rem;
+      margin-top: .8rem;
+      font-size: .9rem;
       min-height: 1.2rem;
     }
-    #status.error { color: var(--danger); }
-    #status.ok { color: #15803d; }
+    #status.error { color: var(--danger); font-weight: 500; }
+    #status.ok { color: var(--success); font-weight: 500; }
+
+    /* --- In-browser recording --------------------------------------------- */
     #preview {
       display: none;
       width: 100%;
       max-height: 340px;
       background: #000;
-      border-radius: 8px;
-      margin-top: 0.75rem;
+      border-radius: 12px;
+      margin-top: .9rem;
+      box-shadow: var(--shadow-card);
+    }
+    #rec-indicator {
+      background: var(--danger-soft);
+      color: var(--danger);
+      border: 1px solid #fecaca;
+      border-radius: 999px;
+      padding: .3rem .85rem;
+      font-size: .85rem;
+      font-weight: 600;
     }
     .rec-dot {
       display: inline-block;
@@ -82,150 +214,266 @@
       border-radius: 50%;
       background: var(--danger);
       animation: blink 1s infinite;
-      margin-right: 0.4rem;
+      margin-right: .4rem;
     }
     @keyframes blink { 50% { opacity: 0.2; } }
-    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+
+    /* --- Session list ------------------------------------------------------ */
+    #sessions { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: .92rem; }
     th, td {
       text-align: left;
-      padding: 0.5rem 0.6rem;
+      padding: .65rem .75rem;
       border-bottom: 1px solid var(--border);
     }
-    th { color: var(--muted); font-weight: 600; }
-    tr.session { cursor: pointer; }
-    tr.session:hover { background: #eef4ff; }
-    tr.session.playing { background: #dbeafe; }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: .72rem;
+      text-transform: uppercase;
+      letter-spacing: .07em;
+    }
+    tr.session { cursor: pointer; transition: background .12s; }
+    tr.session:hover { background: var(--accent-soft); }
+    tr.session.playing { background: #dbe7ff; box-shadow: inset 3px 0 0 var(--accent); }
+    tr.session td:first-child { font-weight: 500; }
+    tr.session td:last-child { white-space: nowrap; text-align: right; }
     .empty { color: var(--muted); font-style: italic; }
     #player {
       display: none;
       width: 100%;
       max-height: 400px;
       background: #000;
-      border-radius: 8px;
-      margin-bottom: 0.75rem;
+      border-radius: 12px;
+      margin-bottom: .9rem;
+      box-shadow: var(--shadow-card);
     }
-    #player-title { font-size: 0.9rem; color: var(--muted); margin: 0 0 0.5rem; }
+    #player-title { font-size: .88rem; color: var(--muted); margin: 0 0 .5rem; }
+
+    /* --- Per-session action buttons ---------------------------------------- */
     button.analyze {
-      padding: 0.25rem 0.7rem;
-      font-size: 0.85rem;
+      background: #fff;
+      color: var(--accent);
+      border: 1px solid #c9d7f5;
+      padding: .3rem .75rem;
+      font-size: .82rem;
       white-space: nowrap;
+      box-shadow: none;
     }
-    button.analyze + button.analyze { margin-left: 0.4rem; }
-    tr.detail-row td {
-      background: #f9fafb;
-      padding: 0.9rem 1rem;
-      cursor: default;
+    button.analyze:hover:not(:disabled) {
+      background: var(--accent-soft);
+      color: var(--accent-dark);
+      border-color: var(--accent);
     }
-    .analysis-error { color: var(--danger); font-size: 0.9rem; }
-    .analysis-loading { color: var(--muted); font-size: 0.9rem; }
-    .question-card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 0.75rem 1rem;
-      margin-bottom: 0.75rem;
-    }
-    .question-card h4 { margin: 0 0 0.5rem; font-size: 0.95rem; }
-    .question-card dl { margin: 0; font-size: 0.9rem; }
-    .question-card dt { font-weight: 600; color: var(--muted); margin-top: 0.5rem; }
-    .question-card dd { margin: 0.1rem 0 0; }
-    .question-card ul { margin: 0.1rem 0 0; padding-left: 1.2rem; }
-    details.transcript { font-size: 0.88rem; margin-top: 0.25rem; }
-    details.transcript summary { cursor: pointer; color: var(--muted); }
-    details.transcript p { white-space: pre-wrap; }
-    .voice-stats { display: flex; gap: 0.6rem; flex-wrap: wrap; margin-bottom: 0.75rem; }
-    .voice-stat {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 0.4rem 0.8rem;
-      font-size: 0.85rem;
-    }
-    .voice-stat b { display: block; font-size: 1.05rem; }
-    .voice-narrative { font-size: 0.92rem; white-space: pre-wrap; margin: 0 0 0.75rem; }
-    .moment {
-      border-left: 3px solid var(--border);
-      padding: 0.3rem 0.8rem;
-      margin: 0 0 0.6rem;
-      font-size: 0.9rem;
-    }
-    .moment.helped { border-left-color: #15803d; }
-    .moment.hurt { border-left-color: var(--danger); }
-    .moment .stamp { font-weight: 600; margin-right: 0.4rem; }
-    .moment .fix { color: var(--muted); }
+    button.analyze + button.analyze { margin-left: .4rem; }
     button.final-report {
-      background: linear-gradient(135deg, #7c3aed, #4f46e5);
-      font-weight: 600;
-      padding: 0.25rem 0.7rem;
-      font-size: 0.85rem;
+      background: linear-gradient(135deg, var(--purple-1), var(--purple-2));
+      font-weight: 700;
+      padding: .3rem .8rem;
+      font-size: .82rem;
       white-space: nowrap;
-      margin-left: 0.4rem;
+      margin-left: .4rem;
+      box-shadow: 0 3px 10px -3px rgba(109, 40, 217, .55);
     }
     button.final-report:hover:not(:disabled) {
       background: linear-gradient(135deg, #6d28d9, #4338ca);
     }
-    .report {
-      border: 2px solid #7c3aed;
-      border-radius: 10px;
+
+    /* --- Inline analysis panels --------------------------------------------- */
+    tr.detail-row td {
+      background: #f8fafd;
+      padding: 1.1rem 1.25rem;
+      cursor: default;
+    }
+    .analysis-error { color: var(--danger); font-size: .9rem; font-weight: 500; }
+    .analysis-loading { color: var(--muted); font-size: .9rem; font-style: italic; }
+
+    /* Q&A review cards */
+    .question-card {
       background: var(--card);
-      padding: 1rem 1.25rem;
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 10px;
+      padding: .85rem 1.1rem;
+      margin-bottom: .8rem;
+      box-shadow: 0 1px 2px rgba(23, 35, 59, .05);
+    }
+    .question-card h4 { margin: 0 0 .5rem; font-size: .95rem; }
+    .question-card dl { margin: 0; font-size: .9rem; }
+    .question-card dt {
+      font-weight: 700;
+      font-size: .72rem;
+      text-transform: uppercase;
+      letter-spacing: .06em;
+      color: var(--muted);
+      margin-top: .6rem;
+    }
+    .question-card dd { margin: .15rem 0 0; }
+    .question-card ul { margin: .1rem 0 0; padding-left: 1.2rem; }
+    details.transcript { font-size: .88rem; margin-top: .35rem; }
+    details.transcript summary { cursor: pointer; color: var(--muted); font-weight: 500; }
+    details.transcript summary:hover { color: var(--accent); }
+    details.transcript p { white-space: pre-wrap; }
+
+    /* Voice & body metric tiles + narratives */
+    .voice-stats { display: flex; gap: .7rem; flex-wrap: wrap; margin-bottom: .9rem; }
+    .voice-stat {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: .55rem .9rem;
+      font-size: .78rem;
+      color: var(--muted);
+      min-width: 8.5rem;
+      box-shadow: 0 1px 2px rgba(23, 35, 59, .05);
+    }
+    .voice-stat b {
+      display: block;
+      font-size: 1.25rem;
+      color: var(--text);
+      letter-spacing: -.02em;
+      font-variant-numeric: tabular-nums;
+    }
+    .voice-narrative { font-size: .93rem; white-space: pre-wrap; margin: 0 0 .9rem; }
+    .moment {
+      border-left: 3px solid var(--border);
+      border-radius: 0 8px 8px 0;
+      background: #f1f5f9;
+      padding: .5rem .9rem;
+      margin: 0 0 .6rem;
+      font-size: .9rem;
+    }
+    .moment.helped { border-left-color: var(--success); background: var(--success-soft); }
+    .moment.hurt { border-left-color: var(--danger); background: var(--danger-soft); }
+    .moment .stamp { font-weight: 700; margin-right: .4rem; font-variant-numeric: tabular-nums; }
+    .moment.helped .stamp { color: var(--success); }
+    .moment.hurt .stamp { color: var(--danger); }
+    .moment .fix { color: var(--muted); font-size: .85rem; margin-top: .15rem; }
+
+    /* --- Final combined report ----------------------------------------------- */
+    .report {
+      position: relative;
+      overflow: hidden;
+      border: 1px solid #ddd6fe;
+      border-radius: 14px;
+      background: var(--card);
+      padding: 1.25rem 1.4rem 1.1rem;
+      box-shadow: 0 10px 30px -18px rgba(109, 40, 217, .35);
+    }
+    .report::before {
+      content: "";
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 4px;
+      background: linear-gradient(90deg, var(--purple-1), var(--purple-2), var(--accent));
     }
     .report-header {
       display: flex;
       gap: 1rem;
       align-items: flex-start;
-      margin-bottom: 0.9rem;
+      margin-bottom: .9rem;
     }
     .report-score {
       flex: 0 0 auto;
-      background: linear-gradient(135deg, #7c3aed, #4f46e5);
+      background: linear-gradient(135deg, var(--purple-1), var(--purple-2));
       color: #fff;
-      border-radius: 10px;
-      padding: 0.6rem 0.9rem;
+      border-radius: 12px;
+      padding: .6rem .9rem;
       text-align: center;
       min-width: 4.5rem;
+      box-shadow: 0 6px 16px -6px rgba(109, 40, 217, .6);
     }
-    .report-score b { display: block; font-size: 1.7rem; line-height: 1.1; }
-    .report-score span { font-size: 0.72rem; opacity: 0.9; }
-    .report-impression { margin: 0; font-size: 0.95rem; }
+    .report-score b { display: block; font-size: 1.7rem; line-height: 1.1; letter-spacing: -.02em; }
+    .report-score span { font-size: .72rem; opacity: .9; text-transform: uppercase; letter-spacing: .06em; }
+    .report-impression { margin: 0; font-size: .95rem; }
     .report h3 {
-      font-size: 0.95rem;
-      margin: 1rem 0 0.4rem;
-      color: #4f46e5;
+      font-size: .78rem;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      margin: 1.1rem 0 .45rem;
+      color: var(--purple-2);
     }
-    .report ul.strengths { margin: 0; padding-left: 1.2rem; font-size: 0.92rem; }
-    .report ol.fixes { margin: 0; padding-left: 1.2rem; font-size: 0.92rem; }
-    .report ol.fixes li { margin-bottom: 0.5rem; }
+    .report ul.strengths { margin: 0; padding-left: 1.2rem; font-size: .92rem; }
+    .report ul.strengths li::marker { color: var(--success); }
+    .report ol.fixes { margin: 0; padding-left: 1.2rem; font-size: .92rem; }
+    .report ol.fixes li { margin-bottom: .55rem; }
+    .report ol.fixes li::marker { color: var(--warn); font-weight: 700; }
     .report ol.fixes .why, .report ol.fixes .how {
       display: block;
       color: var(--muted);
-      font-size: 0.88rem;
+      font-size: .88rem;
     }
     .report-section {
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 0.6rem 0.9rem;
-      margin-bottom: 0.6rem;
-      font-size: 0.92rem;
+      border: 1px solid #e7e4f6;
+      border-radius: 10px;
+      background: #fbfaff;
+      padding: .65rem .95rem;
+      margin-bottom: .6rem;
+      font-size: .92rem;
     }
-    .report-section h4 { margin: 0 0 0.25rem; font-size: 0.9rem; }
-    .report-section .headline { font-style: italic; color: var(--muted); margin: 0 0 0.3rem; }
+    .report-section h4 { margin: 0 0 .25rem; font-size: .9rem; }
+    .report-section .headline { font-style: italic; color: var(--muted); margin: 0 0 .3rem; }
     .report-section p { margin: 0; }
+
+    /* --- Small screens ---------------------------------------------------------- */
+    @media (max-width: 720px) {
+      main { padding: 1.25rem 1rem 2.5rem; }
+      .topbar-inner { padding: .6rem 1rem; }
+      section { padding: 1.1rem 1rem; }
+      h1 { font-size: 1.4rem; }
+      .disclaimer { padding: .7rem 1rem; }
+      tr.session td:last-child { white-space: normal; }
+      button.analyze, button.final-report { margin-top: .3rem; }
+      .report-header { flex-direction: column; }
+    }
   </style>
 </head>
 <body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <span class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="9" y="2" width="6" height="12" rx="3"/>
+          <path d="M5 10a7 7 0 0 0 14 0"/>
+          <line x1="12" y1="19" x2="12" y2="22"/>
+        </svg>
+      </span>
+      <div class="brand">
+        <span class="brand-name">Interview Coach</span>
+        <span class="brand-tag">AI-powered mock interview feedback</span>
+      </div>
+    </div>
+  </header>
+
   <div class="disclaimer" role="alert">
-    <strong>&#9888;&#65039; Consent &amp; Legality Notice</strong>
-    Recording calls or meetings without consent may be illegal in some jurisdictions.
-    You are solely responsible for obtaining consent from all parties before recording.
+    <span class="disclaimer-icon" aria-hidden="true">&#9888;&#65039;</span>
+    <div class="disclaimer-text">
+      <strong>Consent &amp; Legality Notice</strong>
+      Recording calls or meetings without consent may be illegal in some jurisdictions.
+      You are solely responsible for obtaining consent from all parties before recording.
+    </div>
   </div>
 
   <main>
-    <h1>Interview Coach</h1>
-    <p class="subtitle">Upload or record interview sessions, then get an AI Q&amp;A review per question, voice &amp; tone feedback, body language feedback — and one combined final report before the real thing.</p>
+    <div class="page-head">
+      <h1>Practice sessions</h1>
+      <p class="subtitle">Upload or record interview sessions, then get an AI Q&amp;A review per question, voice &amp; tone feedback, body language feedback — and one combined final report before the real thing.</p>
+    </div>
 
     <section>
-      <h2>Upload a recording</h2>
+      <div class="card-head">
+        <span class="card-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/>
+            <polyline points="16 16 12 12 8 16"/>
+            <line x1="12" y1="12" x2="12" y2="21"/>
+          </svg>
+        </span>
+        <div>
+          <h2>Upload a recording</h2>
+          <p class="card-desc">Video or audio — MP4, MOV, WebM, M4A, MP3 or WAV, up to 2&nbsp;GB.</p>
+        </div>
+      </div>
       <div class="row">
         <input type="file" id="file-input"
                accept=".mp4,.mov,.webm,.m4a,.mp3,.wav,video/*,audio/*">
@@ -235,7 +483,18 @@
     </section>
 
     <section>
-      <h2>Record in browser</h2>
+      <div class="card-head">
+        <span class="card-icon red" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="23 7 16 12 23 17 23 7"/>
+            <rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+          </svg>
+        </span>
+        <div>
+          <h2>Record in browser</h2>
+          <p class="card-desc">Use your camera and microphone to capture a mock interview right here.</p>
+        </div>
+      </div>
       <div class="row">
         <button id="record-btn">&#9210; Start recording</button>
         <span id="rec-indicator" style="display:none"><span class="rec-dot"></span>Recording&hellip;</span>
@@ -244,7 +503,24 @@
     </section>
 
     <section>
-      <h2>Past sessions</h2>
+      <div class="card-head">
+        <span class="card-icon violet" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/>
+            <line x1="7" y1="2" x2="7" y2="22"/>
+            <line x1="17" y1="2" x2="17" y2="22"/>
+            <line x1="2" y1="12" x2="22" y2="12"/>
+            <line x1="2" y1="7" x2="7" y2="7"/>
+            <line x1="2" y1="17" x2="7" y2="17"/>
+            <line x1="17" y1="17" x2="22" y2="17"/>
+            <line x1="17" y1="7" x2="22" y2="7"/>
+          </svg>
+        </span>
+        <div>
+          <h2>Past sessions</h2>
+          <p class="card-desc">Click a row to play it back, or run any of the analyses.</p>
+        </div>
+      </div>
       <p id="player-title"></p>
       <video id="player" controls playsinline></video>
       <div id="sessions"></div>
