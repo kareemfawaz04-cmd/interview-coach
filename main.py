@@ -1,12 +1,14 @@
 """interview-coach — Phases 1–5: upload/record/playback + Q&A analysis
-+ voice & tone analysis + body language analysis + combined final report.
++ voice & tone analysis + body language analysis + combined final report,
+plus optional speaker diarization ("who said what").
 
 Local-only, single-user FastAPI app. Recordings are stored on disk under
 storage/recordings/ and metadata is kept in a local SQLite database.
 Transcription, voice signal processing (pace, pauses, filler words,
-energy) and body-landmark extraction (MediaPipe: face, hands, pose) all
-run locally; the Q&A review, voice-narrative, body-language-narrative,
-and final-report synthesis steps use the Anthropic Claude API (requires
+energy), body-landmark extraction (MediaPipe: face, hands, pose), and
+speaker diarization (pyannote.audio, requires HF_TOKEN) all run locally;
+the Q&A review, voice-narrative, body-language-narrative, and
+final-report synthesis steps use the Anthropic Claude API (requires
 ANTHROPIC_API_KEY) — text/metrics/landmark-summaries only, never audio,
 video, or image frames.
 """
@@ -25,6 +27,29 @@ from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def _load_env_file(path: Path) -> None:
+    """Minimal .env loader (KEY=VALUE lines, # comments). Values already in
+    the environment win, so `export HF_TOKEN=...` still works — the same
+    plain-os.environ convention used for ANTHROPIC_API_KEY everywhere else.
+    """
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().strip("'\"")
+        if key:
+            os.environ.setdefault(key, value)
+
+
+_load_env_file(Path(os.environ.get("INTERVIEW_COACH_ENV_FILE", BASE_DIR / ".env")))
+
 STORAGE_DIR = Path(os.environ.get("INTERVIEW_COACH_STORAGE", BASE_DIR / "storage"))
 RECORDINGS_DIR = STORAGE_DIR / "recordings"
 DB_PATH = STORAGE_DIR / "sessions.db"
@@ -100,6 +125,17 @@ def init_storage() -> None:
                     REFERENCES sessions(id) ON DELETE CASCADE,
                 created_at TEXT NOT NULL,
                 report_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS transcripts (
+                session_id TEXT PRIMARY KEY
+                    REFERENCES sessions(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                turns_json TEXT NOT NULL,
+                speaker_labels_json TEXT NOT NULL
             )
             """
         )
@@ -261,6 +297,33 @@ Cover every interviewer question you can identify, in order. If the
 transcript contains no identifiable interview questions, return
 {"questions": []}."""
 
+DIARIZED_ANALYSIS_SYSTEM_PROMPT = """\
+You are an experienced interview coach reviewing the transcript of a recorded
+interview. The transcript is labeled by speaker ("Speaker 1:", "Speaker 2:",
+...). Work out from the dialogue which speaker is the interviewer asking the
+questions and which is the candidate answering them — the numbering is
+arbitrary (either may talk first), so attribute each question and answer to
+the right speaker even across multiple back-and-forth exchanges.
+
+Respond with ONLY a JSON object (no markdown fences, no commentary) with this
+exact shape:
+{
+  "questions": [
+    {
+      "question": "what the interviewer asked, paraphrased or quoted",
+      "answer_summary": "brief summary of how the candidate answered",
+      "went_well": "what the candidate did well in this answer",
+      "weaknesses": "what was weak, wrong, or missing in this answer",
+      "better_answer": "what a strong answer would have said instead",
+      "improvement_tips": ["concrete, actionable tip", "..."]
+    }
+  ]
+}
+
+Cover every interviewer question you can identify, in order. If the
+transcript contains no identifiable interview questions, return
+{"questions": []}."""
+
 
 def _get_whisper_model():
     """Lazily load and cache the faster-whisper model for the process."""
@@ -296,9 +359,12 @@ def extract_json(text: str) -> dict:
     return json.loads(text[start : end + 1])
 
 
-def analyze_transcript(transcript: str) -> list[dict]:
+def analyze_transcript(transcript: str, diarized: bool = False) -> list[dict]:
     """Send the transcript to the Claude API; return the per-question review.
 
+    When diarized, `transcript` is speaker-labeled dialogue ("Speaker 1: ...")
+    and the prompt asks Claude to attribute questions/answers by speaker
+    instead of inferring speakers from context.
     Tests monkeypatch this function to avoid real API calls.
     """
     import anthropic
@@ -307,11 +373,16 @@ def analyze_transcript(transcript: str) -> list[dict]:
     response = client.messages.create(
         model=CLAUDE_MODEL,
         max_tokens=8000,
-        system=ANALYSIS_SYSTEM_PROMPT,
+        system=DIARIZED_ANALYSIS_SYSTEM_PROMPT if diarized else ANALYSIS_SYSTEM_PROMPT,
         messages=[
             {
                 "role": "user",
-                "content": f"Here is the interview transcript:\n\n{transcript}",
+                "content": (
+                    "Here is the speaker-labeled interview transcript:"
+                    if diarized
+                    else "Here is the interview transcript:"
+                )
+                + f"\n\n{transcript}",
             }
         ],
     )
@@ -352,8 +423,9 @@ def analyze_session(session_id: str) -> dict:
             "the server to enable analysis.",
         )
 
+    path = Path(row["stored_path"])
     try:
-        transcript = transcribe_recording(Path(row["stored_path"]))
+        transcript = transcribe_recording(path)
     except HTTPException:
         raise
     except Exception as exc:
@@ -366,8 +438,29 @@ def analyze_session(session_id: str) -> dict:
             detail="No speech could be transcribed from this recording.",
         )
 
+    # Speaker diarization is an enhancement, never a requirement: any failure
+    # (missing HF_TOKEN, missing pyannote, model or audio errors) falls back
+    # to the flat-transcript analysis exactly as before.
+    speaker_turns = None
+    diarization_error = None
     try:
-        questions = analyze_transcript(transcript)
+        segments = diarize_recording(path)
+        words = transcribe_with_word_timestamps(path)
+        speaker_turns = merge_words_with_speakers(words, segments) or None
+        if speaker_turns is None:
+            diarization_error = "Diarization produced no usable speaker segments."
+    except Exception as exc:
+        diarization_error = f"Speaker diarization unavailable: {exc}"
+
+    speaker_labels = default_speaker_labels(speaker_turns) if speaker_turns else None
+
+    try:
+        if speaker_turns:
+            questions = analyze_transcript(
+                format_speaker_dialogue(speaker_turns), diarized=True
+            )
+        else:
+            questions = analyze_transcript(transcript)
     except HTTPException:
         raise
     except Exception as exc:
@@ -387,12 +480,31 @@ def analyze_session(session_id: str) -> dict:
             "(:session_id, :created_at, :transcript, :questions_json)",
             record,
         )
+        if speaker_turns:
+            conn.execute(
+                "INSERT OR REPLACE INTO transcripts VALUES (?, ?, ?, ?)",
+                (
+                    session_id,
+                    record["created_at"],
+                    json.dumps(speaker_turns),
+                    json.dumps(speaker_labels),
+                ),
+            )
+        else:
+            # Don't leave a stale speaker-labeled transcript from an earlier
+            # run alongside a newer flat analysis.
+            conn.execute(
+                "DELETE FROM transcripts WHERE session_id = ?", (session_id,)
+            )
 
     return {
         "session_id": session_id,
         "created_at": record["created_at"],
         "transcript": transcript,
         "questions": questions,
+        "speaker_turns": speaker_turns,
+        "speaker_labels": speaker_labels,
+        "diarization_error": diarization_error,
     }
 
 
@@ -407,6 +519,217 @@ def get_analysis(session_id: str) -> dict:
             status_code=404, detail="No analysis found for this session."
         )
     return analysis_to_dict(row)
+
+
+# --- Speaker diarization ("who said what") -----------------------------------
+#
+# Optional enhancement over the Phase 2 analysis. pyannote.audio's gated
+# speaker-diarization-3.1 pipeline (needs an HF_TOKEN with access to the
+# model, e.g. via a .env file) runs locally over the recording's audio and
+# labels who spoke when. Those segments are merged with the Whisper word
+# timestamps into speaker turns that (a) feed the Q&A analysis as labeled
+# dialogue and (b) are stored in the `transcripts` table for the "who said
+# what" view. Diarization failing — for any reason — just means the analysis
+# falls back to the flat transcript exactly as before.
+
+DIARIZATION_MODEL = "pyannote/speaker-diarization-3.1"
+
+_diarization_pipeline = None
+
+
+def _get_diarization_pipeline():
+    """Lazily load and cache the pyannote pipeline for the process."""
+    global _diarization_pipeline
+    if _diarization_pipeline is None:
+        from pyannote.audio import Pipeline
+
+        pipeline = Pipeline.from_pretrained(
+            DIARIZATION_MODEL, use_auth_token=os.environ["HF_TOKEN"]
+        )
+        if pipeline is None:
+            raise RuntimeError(
+                f"could not load {DIARIZATION_MODEL} — check that your "
+                "HF_TOKEN has been granted access to the gated model."
+            )
+        _diarization_pipeline = pipeline
+    return _diarization_pipeline
+
+
+def diarize_recording(path: Path) -> list[dict]:
+    """Run speaker diarization locally over the recording's audio.
+
+    Returns [{"speaker": "SPEAKER_00", "start": float, "end": float}, ...]
+    sorted by start time. The audio is decoded with the same PyAV path as
+    Phase 3, so every allowed upload format (including video) works. Tests
+    monkeypatch this function to avoid the gated model download.
+    """
+    if not os.environ.get("HF_TOKEN"):
+        raise RuntimeError(
+            "HF_TOKEN is not set. Speaker diarization uses the gated "
+            f"{DIARIZATION_MODEL} Hugging Face model — put HF_TOKEN=... in "
+            "the project's .env file (or export it) and restart the server."
+        )
+    import numpy as np
+    import torch
+
+    samples = np.asarray(load_audio_samples(path), dtype=np.float32).reshape(1, -1)
+    annotation = _get_diarization_pipeline()(
+        {"waveform": torch.from_numpy(samples), "sample_rate": AUDIO_SAMPLE_RATE}
+    )
+    segments = [
+        {"speaker": label, "start": round(turn.start, 3), "end": round(turn.end, 3)}
+        for turn, _track, label in annotation.itertracks(yield_label=True)
+    ]
+    segments.sort(key=lambda s: (s["start"], s["end"]))
+    return segments
+
+
+def merge_words_with_speakers(words: list[dict], segments: list[dict]) -> list[dict]:
+    """Merge Whisper word timestamps with diarization segments into turns.
+
+    Each word goes to the segment containing its midpoint (or the nearest
+    segment — Whisper and pyannote timestamps never align exactly), and
+    consecutive words from the same speaker become one turn:
+    [{"speaker", "start", "end", "text"}, ...]. Pyannote's arbitrary
+    SPEAKER_xx ids become "Speaker 1", "Speaker 2", ... in order of first
+    appearance.
+    """
+    if not words or not segments:
+        return []
+    segments = sorted(segments, key=lambda s: (s["start"], s["end"]))
+    labels: dict[str, str] = {}
+    for seg in segments:
+        labels.setdefault(seg["speaker"], f"Speaker {len(labels) + 1}")
+
+    def nearest_speaker(mid: float) -> str:
+        best, best_gap = segments[0], math.inf
+        for seg in segments:
+            if seg["start"] <= mid <= seg["end"]:
+                return seg["speaker"]
+            gap = min(abs(mid - seg["start"]), abs(mid - seg["end"]))
+            if gap < best_gap:
+                best, best_gap = seg, gap
+        return best["speaker"]
+
+    turns: list[dict] = []
+    for word in words:
+        text = word["word"].strip()
+        if not text:
+            continue
+        speaker = labels[nearest_speaker((word["start"] + word["end"]) / 2)]
+        if turns and turns[-1]["speaker"] == speaker:
+            turns[-1]["end"] = word["end"]
+            turns[-1]["text"] += " " + text
+        else:
+            turns.append(
+                {
+                    "speaker": speaker,
+                    "start": word["start"],
+                    "end": word["end"],
+                    "text": text,
+                }
+            )
+    return turns
+
+
+def default_speaker_labels(turns: list[dict]) -> dict[str, str]:
+    """Identity mapping ({"Speaker 1": "Speaker 1", ...}) that the
+    speaker-labels endpoint (and a future rename UI) can overwrite with real
+    names without touching the stored turns."""
+    labels: dict[str, str] = {}
+    for turn in turns:
+        labels.setdefault(turn["speaker"], turn["speaker"])
+    return labels
+
+
+def format_speaker_dialogue(
+    turns: list[dict], labels: dict[str, str] | None = None
+) -> str:
+    """Render speaker turns as "Speaker 1: ..." dialogue lines."""
+    labels = labels or {}
+    return "\n".join(
+        f"{labels.get(t['speaker'], t['speaker'])}: {t['text']}" for t in turns
+    )
+
+
+def transcript_to_dict(row: sqlite3.Row) -> dict:
+    return {
+        "session_id": row["session_id"],
+        "created_at": row["created_at"],
+        "diarized": True,
+        "turns": json.loads(row["turns_json"]),
+        "speaker_labels": json.loads(row["speaker_labels_json"]),
+    }
+
+
+@app.get("/api/sessions/{session_id}/transcript")
+def get_transcript(session_id: str) -> dict:
+    """Speaker-labeled turns when diarization ran; the flat transcript
+    otherwise."""
+    with get_db() as conn:
+        trow = conn.execute(
+            "SELECT * FROM transcripts WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        arow = conn.execute(
+            "SELECT * FROM analyses WHERE session_id = ?", (session_id,)
+        ).fetchone()
+    if trow is not None:
+        return transcript_to_dict(trow)
+    if arow is not None:
+        return {
+            "session_id": session_id,
+            "created_at": arow["created_at"],
+            "diarized": False,
+            "transcript": arow["transcript"],
+        }
+    raise HTTPException(
+        status_code=404,
+        detail="No transcript found for this session. Run the Q&A analysis first.",
+    )
+
+
+@app.post("/api/sessions/{session_id}/speaker-labels")
+def update_speaker_labels(session_id: str, labels: dict[str, str]) -> dict:
+    """Rename speakers, e.g. {"Speaker 1": "Interviewer", "Speaker 2": "Me"}.
+
+    Partial updates are fine — unmentioned speakers keep their current name.
+    The stored turns keep the canonical "Speaker N" keys; only the display
+    mapping changes.
+    """
+    if not labels:
+        raise HTTPException(
+            status_code=400,
+            detail='Provide at least one label, e.g. {"Speaker 1": "Interviewer"}.',
+        )
+    with get_db() as conn:
+        trow = conn.execute(
+            "SELECT * FROM transcripts WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if trow is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No speaker-labeled transcript for this session — run "
+                "the Q&A analysis (with diarization available) first.",
+            )
+        stored = json.loads(trow["speaker_labels_json"])
+        unknown = sorted(set(labels) - set(stored))
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown speaker(s): {', '.join(unknown)}. "
+                f"Known: {', '.join(stored)}.",
+            )
+        cleaned = {key: value.strip() for key, value in labels.items()}
+        if not all(cleaned.values()):
+            raise HTTPException(
+                status_code=400, detail="Speaker names must be non-empty."
+            )
+        stored.update(cleaned)
+        conn.execute(
+            "UPDATE transcripts SET speaker_labels_json = ? WHERE session_id = ?",
+            (json.dumps(stored), session_id),
+        )
+    return {"session_id": session_id, "speaker_labels": stored}
 
 
 # --- Phase 3: voice & tone analysis -----------------------------------------

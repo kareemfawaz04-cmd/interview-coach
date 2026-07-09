@@ -21,6 +21,30 @@ mediapipe>=0.10,<0.11
 # Phase 5 — combined final report: pure synthesis over the stored Phase 2-4
 # results via the Claude API. No new dependencies (anthropic already above).
 
+# Speaker diarization ("who said what") — local pyannote.audio pipeline over
+# the gated pyannote/speaker-diarization-3.1 model (needs HF_TOKEN, see
+# README). HEAVY: pulls in torch/torchaudio (several GB with CUDA libs on
+# Linux) — the same dependency-weight tradeoff flagged for whisper in
+# Phase 2. Optional at runtime: without it (or without HF_TOKEN), analysis
+# falls back to the flat transcript. The .env file is read by a tiny
+# built-in loader — no python-dotenv needed.
+#
+# Version pins below were tightened after independently running the REAL
+# (un-mocked) diarization pipeline against real audio — the original <2.9
+# cap alone was not enough; two more incompatibilities only show up at
+# runtime, never in the mocked pytest suite:
+#   - torch/torchaudio must be <2.6: torch 2.6 flipped torch.load's default
+#     to weights_only=True, which breaks pytorch_lightning's checkpoint
+#     loader for pyannote's older checkpoint format
+#     (torch.torch_version.TorchVersion global not allow-listed).
+#   - huggingface_hub must be <0.26: pyannote.audio 3.4.0 still calls
+#     hf_hub_download(..., use_auth_token=...), a kwarg newer
+#     huggingface_hub versions (1.x) removed in favor of `token=`.
+pyannote.audio>=3.1,<4.0
+torch>=2.0,<2.6
+torchaudio>=2.0,<2.6
+huggingface_hub>=0.19,<0.26
+
 # Tests
 pytest>=8.4,<10
 httpx>=0.28,<1.0

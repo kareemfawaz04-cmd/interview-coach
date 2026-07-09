@@ -7,10 +7,11 @@ looked (body language) — and one combined final report with an overall score,
 your top strengths, and the top 3 things to fix before the real interview.
 
 The project was built in five phases and is now **complete**: this repository
-implements **all 5 phases**. All heavy processing (transcription, voice signal
-analysis, body landmark extraction) runs locally and free; only the written
-coaching feedback uses the Anthropic Claude API, and only text/metrics are
-ever sent — never your audio, video, or images.
+implements **all 5 phases**, plus optional **speaker diarization** ("who said
+what", see below). All heavy processing (transcription, voice signal
+analysis, body landmark extraction, speaker diarization) runs locally and
+free; only the written coaching feedback uses the Anthropic Claude API, and
+only text/metrics are ever sent — never your audio, video, or images.
 
 > ## ⚠️ Consent & Legality Disclaimer
 >
@@ -180,6 +181,69 @@ No new environment variables and no new dependencies. `ANTHROPIC_API_KEY`
 (required since Phase 2) is also required for the synthesis — without it,
 `POST …/final-report` returns the same kind of clear 500 error.
 
+## Speaker diarization — "who said what" (post-Phase 5)
+
+- **Diarization is local** and runs automatically as part of the Q&A analysis
+  (`POST …/analyze`) when configured:
+  [pyannote.audio](https://github.com/pyannote/pyannote-audio)'s
+  `speaker-diarization-3.1` pipeline labels who spoke when, and those speaker
+  segments are merged with the Whisper word timestamps into **speaker turns**
+  (each word joins the segment containing its midpoint, or the nearest one;
+  consecutive same-speaker words become one turn).
+- Speakers get friendly sequential names — **Speaker 1, Speaker 2, …** in
+  order of first appearance (not pyannote's arbitrary `SPEAKER_00` ids) —
+  and a per-session rename mapping (see the speaker-labels endpoint below)
+  lets you swap in real names later without touching the stored turns.
+- **The Q&A review gets better**: when diarization succeeds, Claude receives
+  the speaker-labeled dialogue (`Speaker 1: … / Speaker 2: …`) instead of
+  the flat transcript, so interviewer questions vs. candidate answers are
+  attributed correctly even across many back-and-forth exchanges.
+- **Diarization is an enhancement, never a requirement.** If `HF_TOKEN` is
+  missing, pyannote isn't installed, or the pipeline fails for any reason,
+  the analysis silently falls back to the flat-transcript behavior (the
+  analyze response reports the reason in `diarization_error`). Nothing
+  crashes.
+- The frontend's Q&A panel shows the turn-by-turn "who said what" transcript
+  (**Show full transcript (by speaker)**) when available. A full in-UI rename
+  flow is future work; the API for it already exists.
+
+### HF_TOKEN required for diarization
+
+`pyannote/speaker-diarization-3.1` (and its `segmentation-3.0` dependency)
+are **gated** Hugging Face models: create a token at
+<https://huggingface.co/settings/tokens> and accept both models' terms, then
+put the token in a `.env` file in the project root (loaded automatically at
+startup; a plain exported env var works too):
+
+```bash
+echo 'HF_TOKEN=hf_...' > .env
+```
+
+The model weights are downloaded once on first use and cached by Hugging
+Face. Like the analyses, audio never leaves your machine — the token is only
+used to download the model.
+
+> **Dependency weight warning** — like the whisper/torch tradeoff flagged in
+> Phase 2: `pyannote.audio` pulls in **torch and torchaudio** (several GB
+> with CUDA libraries on Linux). It's listed in `requirements.txt`, but the
+> app runs fine without it installed — you just don't get speaker labels.
+
+### Endpoints (diarization)
+
+- `GET /api/sessions/{id}/transcript` — the speaker-labeled transcript:
+  `{session_id, created_at, diarized: true, turns: [{speaker, start, end,
+  text}], speaker_labels: {"Speaker 1": "Speaker 1", ...}}`. If diarization
+  didn't run for the latest analysis, returns `{diarized: false, transcript}`
+  (the flat text). 404 if the session was never analyzed.
+- `POST /api/sessions/{id}/speaker-labels` — rename speakers with a partial
+  mapping, e.g. `{"Speaker 1": "Interviewer"}`; unmentioned speakers keep
+  their names. Returns the full updated mapping. 400 on unknown speakers or
+  empty names, 404 if there is no speaker-labeled transcript.
+- `POST /api/sessions/{id}/analyze` (existing) now also returns
+  `speaker_turns`, `speaker_labels`, and `diarization_error` alongside the
+  transcript and questions, and refreshes the stored speaker transcript on
+  every run.
+
 ### ANTHROPIC_API_KEY required for analysis
 
 The analysis step calls the Claude API and needs an API key in the
@@ -231,9 +295,11 @@ main.py                 FastAPI backend (upload/list/stream + analyze endpoints)
 static/index.html       Frontend (vanilla HTML/CSS/JS)
 storage/recordings/     Stored media files (gitignored)
 storage/sessions.db     SQLite metadata + analyses store (gitignored)
+tests/conftest.py       Keeps the real .env/HF_TOKEN out of all tests
 tests/test_smoke.py     Phase 1 smoke tests
 tests/test_analysis.py  Phase 2 analysis endpoint tests (whisper/Claude stubbed)
 tests/test_voice.py     Phase 3 voice analysis tests (whisper/audio/Claude stubbed)
 tests/test_body.py      Phase 4 body language tests (MediaPipe/Claude stubbed)
 tests/test_final.py     Phase 5 final report tests (all analysis steps stubbed)
+tests/test_diarization.py  Speaker diarization tests (pyannote/whisper/Claude stubbed)
 ```

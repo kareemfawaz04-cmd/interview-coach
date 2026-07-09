@@ -315,6 +315,12 @@
     details.transcript summary:hover { color: var(--accent); }
     details.transcript p { white-space: pre-wrap; }
 
+    /* Speaker-labeled transcript turns */
+    .turn { margin: .45rem 0 0; }
+    .turn .speaker { font-weight: 700; }
+    .turn.speaker-odd .speaker { color: var(--accent); }
+    .turn.speaker-even .speaker { color: var(--purple-2); }
+
     /* Voice & body metric tiles + narratives */
     .voice-stats { display: flex; gap: .7rem; flex-wrap: wrap; margin-bottom: .9rem; }
     .voice-stat {
@@ -865,7 +871,7 @@
 
     // --- Q&A analysis (Phase 2) -----------------------------------------
 
-    function renderAnalysis(container, analysis) {
+    function renderAnalysis(container, analysis, transcriptData) {
       container.replaceChildren();
       if (!analysis.questions.length) {
         const p = document.createElement('p');
@@ -909,7 +915,30 @@
         card.appendChild(dl);
         container.appendChild(card);
       });
-      if (analysis.transcript) {
+      const turns = transcriptData && transcriptData.diarized &&
+        Array.isArray(transcriptData.turns) ? transcriptData.turns : null;
+      if (turns && turns.length) {
+        const details = document.createElement('details');
+        details.className = 'transcript';
+        const summary = document.createElement('summary');
+        summary.textContent = 'Show full transcript (by speaker)';
+        details.appendChild(summary);
+        const labels = transcriptData.speaker_labels || {};
+        const speakerOrder = [];
+        for (const turn of turns) {
+          if (!speakerOrder.includes(turn.speaker)) speakerOrder.push(turn.speaker);
+          const div = document.createElement('div');
+          div.className = 'turn ' +
+            (speakerOrder.indexOf(turn.speaker) % 2 ? 'speaker-even' : 'speaker-odd');
+          const who = document.createElement('span');
+          who.className = 'speaker';
+          who.textContent = (labels[turn.speaker] || turn.speaker) + ':';
+          div.appendChild(who);
+          div.appendChild(document.createTextNode(' ' + (turn.text || '')));
+          details.appendChild(div);
+        }
+        container.appendChild(details);
+      } else if (analysis.transcript) {
         const details = document.createElement('details');
         details.className = 'transcript';
         const summary = document.createElement('summary');
@@ -918,6 +947,17 @@
         p.textContent = analysis.transcript;
         details.append(summary, p);
         container.appendChild(details);
+      }
+    }
+
+    // The speaker-labeled transcript ("who said what") only exists when
+    // diarization ran server-side; missing/404 just means the flat view.
+    async function fetchSpeakerTranscript(sessionId) {
+      try {
+        const res = await fetch('/api/sessions/' + sessionId + '/transcript');
+        return res.ok ? await res.json() : null;
+      } catch (err) {
+        return null;
       }
     }
 
@@ -958,7 +998,8 @@
           const body = await res.json().catch(() => ({}));
           throw new Error(body.detail || ('Analysis failed (HTTP ' + res.status + ')'));
         }
-        renderAnalysis(cell, await res.json());
+        const analysis = await res.json();
+        renderAnalysis(cell, analysis, await fetchSpeakerTranscript(session.id));
         btn.dataset.loaded = '1';
         btn.textContent = 'Re-analyze';
       } catch (err) {
