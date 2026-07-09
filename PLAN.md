@@ -79,26 +79,61 @@ upload/store/list/playback).
 
 ---
 
-## Phase 2 — Questions & answers analysis — NOT STARTED
+## Phase 2 — Questions & answers analysis — ✅ DONE (committed & pushed)
+
+**Repo:** https://github.com/kareemfawaz04-cmd/interview-coach
+**Commit:** `ec8ddc0` — "Phase 2: local Whisper transcription + Claude API Q&A analysis"
 
 Transcribe the audio, separate interviewer questions from the user's
 answers, and generate a written review per question: what was asked,
 what the user did well, what was weak/wrong, what they should have said
 instead, and concretely how to improve.
 
-**Planned approach (discussed with user, not yet built):**
-- **Transcription:** local Whisper (free, runs on-device, no audio
-  leaves the machine). Tradeoff flagged to user: slower than an API,
-  and pulling in `torch`/`ffmpeg`-based dependencies is a heavier local
-  install than Phase 1's dependencies.
-- **Q&A segmentation + written analysis:** requires real LLM reasoning
-  over the transcript (identifying question/answer boundaries, judging
-  answer quality, drafting improved phrasing). No good free/local
-  substitute for this reasoning step at usable quality — will use the
-  Claude API directly for this step (text-only, so cost is small per
-  session — pennies, not dollars, but not zero). **This paid-API use
-  will be flagged to the user again at the start of Phase 2 before
-  building, per the cost-tradeoff rule.**
+Built:
+- **Transcription:** local `faster-whisper` (free, on-device). Chosen
+  over openai-whisper — prebuilt CTranslate2 wheels, no torch
+  dependency, bundles its own ffmpeg decoder via PyAV, installs more
+  reliably. Model lazy-loaded and cached on first use so server startup
+  stays fast.
+- **Q&A segmentation + written analysis:** Claude API (text-only,
+  pennies per session) — the paid-API use flagged to and approved by
+  the user before building, per the cost-tradeoff rule. Segments
+  interviewer questions from answers and writes a per-question review:
+  what was asked, what went well, weaknesses, what a stronger answer
+  would have said, and concrete improvement tips.
+- `POST /api/sessions/{id}/analyze` — runs transcription + analysis,
+  stores result in a new `analyses` table (added to the existing
+  SQLite DB via `CREATE TABLE IF NOT EXISTS`, so Phase 1 DBs upgrade in
+  place) keyed to the session id. Re-analyzing replaces the stored
+  result.
+- `GET /api/sessions/{id}/analysis` — fetch stored analysis, 404 if
+  none exists yet.
+- Missing `ANTHROPIC_API_KEY` returns a clear, descriptive 500 *before*
+  transcription starts (no wasted transcription time), not a silent
+  crash. Transcription failures and empty transcripts also surface as
+  clear errors (500 / 422) rather than failing silently.
+- Frontend: each session now has an **Analyze** button — shows a
+  loading state while processing, then renders per-question review
+  cards inline.
+- `tests/test_analysis.py` (pytest): 8 new tests, whisper transcription
+  and the Claude API call both monkeypatched/mocked so tests run fast
+  with no real audio, model download, or API key needed. Covers
+  analyze → fetch, re-analyze replaces stored result, missing session
+  404, missing analysis 404, missing API key 500, transcription
+  failure 500, empty transcript 422, markdown-fenced JSON parsing.
+  **13/13 total tests passing** (5 Phase 1 + 8 Phase 2) — independently
+  re-run by the user's agent (not just the build tool's self-report):
+  ran pytest directly, booted the live server, hit `/api/upload` and
+  `/api/sessions/{id}/analyze` for real, and confirmed the
+  missing-API-key path returns the expected clean 500.
+
+**Run it (now requires `ANTHROPIC_API_KEY` for the analyze step):**
+```bash
+cd ~/projects/interview-coach
+export ANTHROPIC_API_KEY=sk-...
+.venv/bin/uvicorn main:app --reload
+# open http://127.0.0.1:8000
+```
 
 ---
 
