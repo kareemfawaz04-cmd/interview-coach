@@ -1,13 +1,14 @@
-"""interview-coach — Phases 1–4: upload/record/playback + Q&A analysis
-+ voice & tone analysis + body language analysis.
+"""interview-coach — Phases 1–5: upload/record/playback + Q&A analysis
++ voice & tone analysis + body language analysis + combined final report.
 
 Local-only, single-user FastAPI app. Recordings are stored on disk under
 storage/recordings/ and metadata is kept in a local SQLite database.
 Transcription, voice signal processing (pace, pauses, filler words,
 energy) and body-landmark extraction (MediaPipe: face, hands, pose) all
-run locally; the Q&A review, voice-narrative, and body-language-narrative
-steps use the Anthropic Claude API (requires ANTHROPIC_API_KEY) —
-text/metrics/landmark-summaries only, never audio, video, or image frames.
+run locally; the Q&A review, voice-narrative, body-language-narrative,
+and final-report synthesis steps use the Anthropic Claude API (requires
+ANTHROPIC_API_KEY) — text/metrics/landmark-summaries only, never audio,
+video, or image frames.
 """
 
 import json
@@ -89,6 +90,16 @@ def init_storage() -> None:
                 created_at TEXT NOT NULL,
                 metrics_json TEXT NOT NULL,
                 narrative_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS final_reports (
+                session_id TEXT PRIMARY KEY
+                    REFERENCES sessions(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                report_json TEXT NOT NULL
             )
             """
         )
@@ -1266,3 +1277,237 @@ def get_body_analysis(session_id: str) -> dict:
             status_code=404, detail="No body language analysis found for this session."
         )
     return body_analysis_to_dict(row)
+
+
+# --- Phase 5: combined final report -------------------------------------------
+#
+# Pure synthesis over the already-stored Phase 2–4 outputs: the per-question
+# Q&A review, the voice & tone narrative + key metrics, and the body language
+# narrative + key metrics are combined by one Claude call into a single
+# structured report. Nothing is re-transcribed or re-extracted — raw audio and
+# video never enter this step, only the text/JSON results generated earlier.
+
+FINAL_REPORT_SYSTEM_PROMPT = """\
+You are an experienced interview coach writing the final combined review of a
+candidate's recorded practice interview. You are given three already-completed
+analyses of the same session: (1) a per-question Q&A review of what was asked
+and how it was answered, (2) a voice & tone analysis (pace, pauses, filler
+words, energy) with a narrative and timestamped moments, and (3) a body
+language analysis (expressions, gestures, posture, derived from landmark
+geometry) with a narrative and timestamped moments.
+
+Synthesize them into ONE report the candidate would actually read the night
+before a real interview. Weigh content (Q&A) most heavily, then delivery.
+Where the analyses reinforce each other (e.g. hesitant answers + long pauses +
+closed posture), say so — cross-referencing is the whole point of this report.
+
+Respond with ONLY a JSON object (no markdown fences, no commentary) with this
+exact shape:
+{
+  "overall_score": <integer 1-10, honest, where 5 is a middling real-world interview performance>,
+  "overall_impression": "3-5 sentences, written directly to the candidate, on the overall impression an interviewer would walk away with and why",
+  "strengths": ["the candidate's top strengths across content and delivery — specific, evidenced by the analyses", "..."],
+  "top_fixes": [
+    {
+      "fix": "short imperative title of the single change to make",
+      "why": "what it's costing them right now, citing evidence from the analyses",
+      "how": "concrete, practicable way to work on it before the real interview"
+    }
+  ],
+  "sections": {
+    "qa": {"headline": "one-sentence verdict on answer content/structure", "review": "a short paragraph summarizing the Q&A findings"},
+    "voice": {"headline": "one-sentence verdict on vocal delivery", "review": "a short paragraph summarizing the voice & tone findings"},
+    "body": {"headline": "one-sentence verdict on body language", "review": "a short paragraph summarizing the body language findings"}
+  }
+}
+
+"top_fixes" must contain EXACTLY the 3 highest-impact fixes, most impactful
+first. "strengths" should have 3-5 entries. Ground everything in the provided
+analyses (quote or reference specific questions/timestamps where useful) and
+never invent observations that aren't supported by them."""
+
+
+def _final_report_input(qa: dict, voice: dict, body: dict) -> dict:
+    """Compact the three stored analyses for the synthesis call.
+
+    Narratives, moments, and the full per-question review go through as-is;
+    bulky raw material (full transcript, energy/body timelines, per-chunk
+    pace) is reduced to the headline numbers so the call stays cheap.
+    """
+    voice_metrics = voice.get("metrics") or {}
+    pace = voice_metrics.get("pace") or {}
+    pauses = voice_metrics.get("pauses") or {}
+    fillers = voice_metrics.get("filler_words") or {}
+    energy = voice_metrics.get("energy") or {}
+    body_metrics = body.get("metrics") or {}
+    return {
+        "qa_review": {"questions": qa.get("questions", [])},
+        "voice_analysis": {
+            "narrative": voice.get("narrative"),
+            "moments": voice.get("moments", []),
+            "key_metrics": {
+                "overall_wpm": pace.get("overall_wpm"),
+                "long_pauses": {
+                    "count": pauses.get("count"),
+                    "total_seconds": pauses.get("total_seconds"),
+                },
+                "filler_words": {
+                    "total": fillers.get("total"),
+                    "per_minute": fillers.get("per_minute"),
+                    "counts": fillers.get("counts"),
+                },
+                "energy_variation_coefficient": energy.get("variation_coefficient"),
+            },
+        },
+        "body_language_analysis": {
+            "narrative": body.get("narrative"),
+            "moments": body.get("moments", []),
+            "key_metrics": {
+                "detection": body_metrics.get("detection"),
+                "expression": body_metrics.get("expression"),
+                "gesture": body_metrics.get("gesture"),
+                "posture": body_metrics.get("posture"),
+            },
+        },
+    }
+
+
+def synthesize_final_report(qa: dict, voice: dict, body: dict) -> dict:
+    """Send the three stored analyses (never raw media) to the Claude API;
+    return the combined structured report.
+
+    Tests monkeypatch this function to avoid real API calls.
+    """
+    import anthropic
+
+    client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from env
+    response = client.messages.create(
+        model=CLAUDE_MODEL,
+        max_tokens=8000,
+        system=FINAL_REPORT_SYSTEM_PROMPT,
+        messages=[
+            {
+                "role": "user",
+                "content": "Here are the three completed analyses of the "
+                "session:\n\n" + json.dumps(_final_report_input(qa, voice, body), indent=2),
+            }
+        ],
+    )
+    reply = "".join(
+        block.text for block in response.content if block.type == "text"
+    )
+    parsed = extract_json(reply)
+    impression = parsed.get("overall_impression")
+    if not isinstance(impression, str) or not impression:
+        raise ValueError("Model reply did not contain an 'overall_impression' string.")
+    sections = parsed.get("sections")
+    if not isinstance(sections, dict):
+        raise ValueError("Model reply did not contain a 'sections' object.")
+    score = parsed.get("overall_score")
+    return {
+        "overall_score": score if isinstance(score, (int, float)) else None,
+        "overall_impression": impression,
+        "strengths": parsed.get("strengths")
+        if isinstance(parsed.get("strengths"), list) else [],
+        "top_fixes": parsed.get("top_fixes")
+        if isinstance(parsed.get("top_fixes"), list) else [],
+        "sections": sections,
+    }
+
+
+def final_report_to_dict(row: sqlite3.Row) -> dict:
+    return {
+        "session_id": row["session_id"],
+        "created_at": row["created_at"],
+        "report": json.loads(row["report_json"]),
+    }
+
+
+@app.post("/api/sessions/{session_id}/final-report")
+def generate_final_report(session_id: str) -> dict:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        qa_row = conn.execute(
+            "SELECT * FROM analyses WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        voice_row = conn.execute(
+            "SELECT * FROM voice_analyses WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        body_row = conn.execute(
+            "SELECT * FROM body_analyses WHERE session_id = ?", (session_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Recording not found.")
+
+    # The final report only synthesizes the already-stored Phase 2-4 results;
+    # it never triggers them itself — each is a slow (and, for the narrative,
+    # paid) step the user should run deliberately.
+    missing = []
+    if qa_row is None:
+        missing.append("Q&A analysis (POST /api/sessions/{id}/analyze)")
+    if voice_row is None:
+        missing.append("voice & tone analysis (POST /api/sessions/{id}/analyze-voice)")
+    if body_row is None:
+        missing.append("body language analysis (POST /api/sessions/{id}/analyze-body)")
+    if missing:
+        raise HTTPException(
+            status_code=409,
+            detail="The final report combines the three analyses, which must "
+            "be run first. Missing for this session: "
+            + "; ".join(missing)
+            + ". Run the missing analyses, then generate the report again.",
+        )
+
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise HTTPException(
+            status_code=500,
+            detail="ANTHROPIC_API_KEY is not set. The final report synthesis "
+            "uses the Anthropic Claude API — export ANTHROPIC_API_KEY and "
+            "restart the server to enable final reports.",
+        )
+
+    try:
+        report = synthesize_final_report(
+            analysis_to_dict(qa_row),
+            voice_analysis_to_dict(voice_row),
+            body_analysis_to_dict(body_row),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Final report generation failed: {exc}"
+        ) from exc
+
+    record = {
+        "session_id": session_id,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "report_json": json.dumps(report),
+    }
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO final_reports VALUES "
+            "(:session_id, :created_at, :report_json)",
+            record,
+        )
+
+    return {
+        "session_id": session_id,
+        "created_at": record["created_at"],
+        "report": report,
+    }
+
+
+@app.get("/api/sessions/{session_id}/final-report")
+def get_final_report(session_id: str) -> dict:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM final_reports WHERE session_id = ?", (session_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=404, detail="No final report found for this session."
+        )
+    return final_report_to_dict(row)

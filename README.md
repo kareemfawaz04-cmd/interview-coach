@@ -1,9 +1,16 @@
 # Interview Coach
 
-A local-only, single-user web app for practicing and reviewing interviews. The
-long-term goal is an interview analysis coach built in phases — the last
-remaining phase will add a combined final report. This repository currently
-implements **Phases 1–4**.
+A local-only, single-user web app for practicing and reviewing interviews.
+Upload or record an interview, then get an AI coaching review of what was
+asked and how you answered (Q&A), how you sounded (voice & tone), how you
+looked (body language) — and one combined final report with an overall score,
+your top strengths, and the top 3 things to fix before the real interview.
+
+The project was built in five phases and is now **complete**: this repository
+implements **all 5 phases**. All heavy processing (transcription, voice signal
+analysis, body landmark extraction) runs locally and free; only the written
+coaching feedback uses the Anthropic Claude API, and only text/metrics are
+ever sent — never your audio, video, or images.
 
 > ## ⚠️ Consent & Legality Disclaimer
 >
@@ -136,6 +143,43 @@ the MediaPipe holistic model is cached (default
 narrative — without it, `POST …/analyze-body` returns the same kind of clear
 500 error before any landmark extraction work is done.
 
+## Phase 5 — combined final report ✅ done
+
+- **The capstone feature**: one structured report per session that combines
+  the three earlier analyses into what you'd actually read the night before a
+  real interview — an overall score (1–10) and impression, your top
+  strengths, the **top 3 things to fix** (each with why it's costing you and
+  how to work on it), and a section-by-section breakdown (Q&A, voice & tone,
+  body language).
+- **Pure synthesis — nothing is reprocessed.** The already-stored Phase 2–4
+  results (per-question review, voice narrative + key metrics, body language
+  narrative + key metrics) are sent to the Anthropic Claude API in one call;
+  raw audio/video never enters this step and no transcription or landmark
+  extraction is re-run.
+- **All three analyses must exist first.** The report deliberately does *not*
+  auto-trigger the earlier steps (each is slow and the narrative steps are
+  paid) — if any are missing, the endpoint returns a 409 listing exactly
+  which analyses still need to be run.
+- Each session has a prominent **★ Final Report** button after the three
+  analysis buttons, with a loading state; the report renders inline (score
+  badge, impression, strengths, top-3 fixes, section cards) and is stored in
+  a new `final_reports` SQLite table (existing DBs upgrade in place).
+  Regenerating replaces the stored report.
+
+### Endpoints (Phase 5)
+
+- `POST /api/sessions/{id}/final-report` — synthesize the stored Q&A, voice,
+  and body language analyses into the combined report, store and return it
+  (`{session_id, created_at, report: {overall_score, overall_impression,
+  strengths, top_fixes, sections}}`). Returns 409 (with the missing steps
+  listed) if any of the three analyses haven't been run yet.
+- `GET /api/sessions/{id}/final-report` — return the stored final report
+  (404 if not yet generated).
+
+No new environment variables and no new dependencies. `ANTHROPIC_API_KEY`
+(required since Phase 2) is also required for the synthesis — without it,
+`POST …/final-report` returns the same kind of clear 500 error.
+
 ### ANTHROPIC_API_KEY required for analysis
 
 The analysis step calls the Claude API and needs an API key in the
@@ -191,4 +235,5 @@ tests/test_smoke.py     Phase 1 smoke tests
 tests/test_analysis.py  Phase 2 analysis endpoint tests (whisper/Claude stubbed)
 tests/test_voice.py     Phase 3 voice analysis tests (whisper/audio/Claude stubbed)
 tests/test_body.py      Phase 4 body language tests (MediaPipe/Claude stubbed)
+tests/test_final.py     Phase 5 final report tests (all analysis steps stubbed)
 ```

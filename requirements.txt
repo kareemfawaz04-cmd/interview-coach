@@ -18,6 +18,9 @@ numpy>=1.26,<3.0
 # library: sudo apt install libgles2
 mediapipe>=0.10,<0.11
 
+# Phase 5 — combined final report: pure synthesis over the stored Phase 2-4
+# results via the Claude API. No new dependencies (anthropic already above).
+
 # Tests
 pytest>=8.4,<10
 httpx>=0.28,<1.0

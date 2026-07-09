@@ -153,6 +153,64 @@
     .moment.hurt { border-left-color: var(--danger); }
     .moment .stamp { font-weight: 600; margin-right: 0.4rem; }
     .moment .fix { color: var(--muted); }
+    button.final-report {
+      background: linear-gradient(135deg, #7c3aed, #4f46e5);
+      font-weight: 600;
+      padding: 0.25rem 0.7rem;
+      font-size: 0.85rem;
+      white-space: nowrap;
+      margin-left: 0.4rem;
+    }
+    button.final-report:hover:not(:disabled) {
+      background: linear-gradient(135deg, #6d28d9, #4338ca);
+    }
+    .report {
+      border: 2px solid #7c3aed;
+      border-radius: 10px;
+      background: var(--card);
+      padding: 1rem 1.25rem;
+    }
+    .report-header {
+      display: flex;
+      gap: 1rem;
+      align-items: flex-start;
+      margin-bottom: 0.9rem;
+    }
+    .report-score {
+      flex: 0 0 auto;
+      background: linear-gradient(135deg, #7c3aed, #4f46e5);
+      color: #fff;
+      border-radius: 10px;
+      padding: 0.6rem 0.9rem;
+      text-align: center;
+      min-width: 4.5rem;
+    }
+    .report-score b { display: block; font-size: 1.7rem; line-height: 1.1; }
+    .report-score span { font-size: 0.72rem; opacity: 0.9; }
+    .report-impression { margin: 0; font-size: 0.95rem; }
+    .report h3 {
+      font-size: 0.95rem;
+      margin: 1rem 0 0.4rem;
+      color: #4f46e5;
+    }
+    .report ul.strengths { margin: 0; padding-left: 1.2rem; font-size: 0.92rem; }
+    .report ol.fixes { margin: 0; padding-left: 1.2rem; font-size: 0.92rem; }
+    .report ol.fixes li { margin-bottom: 0.5rem; }
+    .report ol.fixes .why, .report ol.fixes .how {
+      display: block;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+    .report-section {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.6rem 0.9rem;
+      margin-bottom: 0.6rem;
+      font-size: 0.92rem;
+    }
+    .report-section h4 { margin: 0 0 0.25rem; font-size: 0.9rem; }
+    .report-section .headline { font-style: italic; color: var(--muted); margin: 0 0 0.3rem; }
+    .report-section p { margin: 0; }
   </style>
 </head>
 <body>
@@ -164,7 +222,7 @@
 
   <main>
     <h1>Interview Coach</h1>
-    <p class="subtitle">Upload or record interview sessions, then get an AI Q&amp;A review per question, voice &amp; tone feedback, and body language feedback.</p>
+    <p class="subtitle">Upload or record interview sessions, then get an AI Q&amp;A review per question, voice &amp; tone feedback, body language feedback — and one combined final report before the real thing.</p>
 
     <section>
       <h2>Upload a recording</h2>
@@ -372,6 +430,143 @@
         p.textContent = err.message;
         cell.appendChild(p);
         btn.textContent = 'Analyze Body Language';
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    // --- Final combined report (Phase 5) -----------------------------------
+
+    function renderFinalReport(container, data) {
+      container.replaceChildren();
+      const report = data.report || {};
+      const box = document.createElement('div');
+      box.className = 'report';
+
+      const header = document.createElement('div');
+      header.className = 'report-header';
+      if (report.overall_score != null) {
+        const score = document.createElement('div');
+        score.className = 'report-score';
+        const b = document.createElement('b');
+        b.textContent = report.overall_score + '/10';
+        const label = document.createElement('span');
+        label.textContent = 'overall';
+        score.append(b, label);
+        header.appendChild(score);
+      }
+      const impression = document.createElement('p');
+      impression.className = 'report-impression';
+      impression.textContent = report.overall_impression || '';
+      header.appendChild(impression);
+      box.appendChild(header);
+
+      if (Array.isArray(report.strengths) && report.strengths.length) {
+        const h = document.createElement('h3');
+        h.textContent = 'What you’re doing well';
+        const ul = document.createElement('ul');
+        ul.className = 'strengths';
+        for (const s of report.strengths) {
+          const li = document.createElement('li');
+          li.textContent = s;
+          ul.appendChild(li);
+        }
+        box.append(h, ul);
+      }
+
+      if (Array.isArray(report.top_fixes) && report.top_fixes.length) {
+        const h = document.createElement('h3');
+        h.textContent = 'Top ' + report.top_fixes.length + ' things to fix';
+        const ol = document.createElement('ol');
+        ol.className = 'fixes';
+        for (const f of report.top_fixes) {
+          const li = document.createElement('li');
+          const title = document.createElement('strong');
+          title.textContent = f.fix || '';
+          li.appendChild(title);
+          if (f.why) {
+            const why = document.createElement('span');
+            why.className = 'why';
+            why.textContent = 'Why: ' + f.why;
+            li.appendChild(why);
+          }
+          if (f.how) {
+            const how = document.createElement('span');
+            how.className = 'how';
+            how.textContent = 'How: ' + f.how;
+            li.appendChild(how);
+          }
+          ol.appendChild(li);
+        }
+        box.append(h, ol);
+      }
+
+      const sections = report.sections || {};
+      const sectionMeta = [
+        ['qa', 'Questions & answers'],
+        ['voice', 'Voice & tone'],
+        ['body', 'Body language'],
+      ];
+      if (sectionMeta.some(([key]) => sections[key])) {
+        const h = document.createElement('h3');
+        h.textContent = 'Section by section';
+        box.appendChild(h);
+        for (const [key, label] of sectionMeta) {
+          const section = sections[key];
+          if (!section) continue;
+          const div = document.createElement('div');
+          div.className = 'report-section';
+          const h4 = document.createElement('h4');
+          h4.textContent = label;
+          div.appendChild(h4);
+          if (section.headline) {
+            const headline = document.createElement('p');
+            headline.className = 'headline';
+            headline.textContent = section.headline;
+            div.appendChild(headline);
+          }
+          if (section.review) {
+            const p = document.createElement('p');
+            p.textContent = section.review;
+            div.appendChild(p);
+          }
+          box.appendChild(div);
+        }
+      }
+
+      container.appendChild(box);
+    }
+
+    async function generateFinalReport(session, sessionRow, btn) {
+      const detailRow = ensureDetailRow(sessionRow, 'report-row');
+      const cell = detailRow.firstElementChild;
+      btn.disabled = true;
+      btn.textContent = 'Generating…';
+      cell.innerHTML = '<p class="analysis-loading">Combining the Q&amp;A, voice &amp; tone, and body language analyses into your final report…</p>';
+      try {
+        // Reuse a stored report if one exists; a second click ("Regenerate")
+        // forces a fresh synthesis.
+        let res = null;
+        if (!btn.dataset.loaded) {
+          res = await fetch('/api/sessions/' + session.id + '/final-report');
+        }
+        if (!res || res.status === 404) {
+          res = await fetch('/api/sessions/' + session.id + '/final-report', { method: 'POST' });
+        }
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.detail || ('Final report failed (HTTP ' + res.status + ')'));
+        }
+        renderFinalReport(cell, await res.json());
+        btn.dataset.loaded = '1';
+        btn.textContent = '★ Regenerate Final Report';
+      } catch (err) {
+        cell.innerHTML = '';
+        const p = document.createElement('p');
+        p.className = 'analysis-error';
+        p.textContent = err.message;
+        cell.appendChild(p);
+        btn.textContent = '★ Final Report';
       } finally {
         btn.disabled = false;
       }
@@ -664,7 +859,15 @@
           e.stopPropagation();
           analyzeBody(s, tr, bodyBtn);
         });
-        actionTd.append(analyzeBtn, voiceBtn, bodyBtn);
+        const reportBtn = document.createElement('button');
+        reportBtn.className = 'final-report';
+        reportBtn.textContent = '★ Final Report';
+        reportBtn.title = 'Combines the Q&A, voice & tone, and body language analyses — run all three first.';
+        reportBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          generateFinalReport(s, tr, reportBtn);
+        });
+        actionTd.append(analyzeBtn, voiceBtn, bodyBtn, reportBtn);
         tr.appendChild(actionTd);
         tr.addEventListener('click', () => playSession(s, tr));
         tbody.appendChild(tr);
