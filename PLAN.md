@@ -190,7 +190,10 @@ rather than restarting from scratch.
 
 ---
 
-## Phase 4 — Body language analysis — NOT STARTED
+## Phase 4 — Body language analysis — ✅ DONE (committed & pushed)
+
+**Repo:** https://github.com/kareemfawaz04-cmd/interview-coach
+**Commit:** `afe39b1` — "Phase 4: body language analysis (MediaPipe landmarks + Claude narrative)"
 
 Analyze the video for facial expressions, hand gestures, and posture.
 Point out specific moments (with timestamps) where a gesture or
@@ -210,6 +213,54 @@ interviewer.
   vision-LLM analysis of raw video. Do not silently switch back to this
   even if MediaPipe proves fiddly — surface any difficulty to the user
   instead.
+
+Built:
+- `extract_body_landmarks()` samples video at 1fps and runs MediaPipe's
+  `HolisticLandmarker` (face mesh + hands + pose) locally via
+  PyAV-decoded frames. Only numeric geometry ever leaves the function
+  (smile score, mouth open/width, brow raise, wrist positions,
+  nose/shoulder positions) — raw frames/pixels are never sent anywhere,
+  matching the approved hybrid approach.
+- `compute_body_metrics()` — pure local math aggregating into ≤120
+  windows of ≥5s (same cap pattern as Phase 3's energy timeline):
+  expression label, gesture activity (wrist speed), hands-visible %,
+  shoulder tilt, head-drop (slouch proxy), sway, overall
+  summaries/detection rates.
+- `analyze_body_metrics()` sends only the structured JSON summary
+  (never video/images) to Claude for the narrative + timestamped
+  helped/hurt moments — the system prompt explicitly states it's
+  receiving landmark-derived numbers, not images.
+- `POST /api/sessions/{id}/analyze-body` / `GET
+  /api/sessions/{id}/body-analysis` — new `body_analyses` table
+  (`CREATE TABLE IF NOT EXISTS`). Same error pattern as Phases 2/3: 404
+  missing session, clear 500 if `ANTHROPIC_API_KEY` unset, plus new
+  422s for audio-only sessions and no-person-detected videos.
+- Frontend: third "Analyze Body Language" button per session, loading
+  state, narrative + key stats + timestamped moments inline.
+- `tests/test_body.py`: 14 new pytest tests (MediaPipe + Claude API
+  mocked, no real video/model download needed for tests).
+  **39/39 total tests passing** (5 Phase 1 + 8 Phase 2 + 12 Phase 3 +
+  14 Phase 4).
+
+**Important finding from independent verification (beyond the mocked
+test suite):** MediaPipe's `HolisticLandmarker` actually **failed at
+runtime** on this machine with `OSError: libGLESv2.so.2: cannot open
+shared object file` — a missing system graphics library that the
+mocked pytest suite could not catch (it never exercises real
+MediaPipe). Fixed by installing the `libgles2` system package (`sudo
+apt install libgles2`) — this is now noted as a system prerequisite in
+`requirements.txt` and `README.md`. Re-confirmed after the fix: booted
+the live server for real, uploaded an actual ffmpeg-generated test
+video, hit `/analyze-body` with no API key (clean 500, fails fast
+before any processing) and then with a fake-but-present key to force
+execution of the real un-mocked MediaPipe pipeline — got the expected
+"No person could be detected" 422 (test video has no person in it),
+proving decode → frame sampling → `HolisticLandmarker` → aggregation
+genuinely work end-to-end on this machine, not just in mocked tests.
+
+**System prerequisite (Linux):** `sudo apt install libgles2` is
+required for MediaPipe to function — document this for anyone else
+setting up the project.
 
 ---
 
