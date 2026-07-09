@@ -137,19 +137,56 @@ export ANTHROPIC_API_KEY=sk-...
 
 ---
 
-## Phase 3 — Voice & tone analysis — NOT STARTED
+## Phase 3 — Voice & tone analysis — ✅ DONE (committed & pushed)
+
+**Repo:** https://github.com/kareemfawaz04-cmd/interview-coach
+**Commit:** `5793b63` — "Phase 3: voice & tone analysis (pace, pauses, fillers, energy + Claude narrative)"
 
 Analyze speaking pace, filler words, long pauses, hesitation,
 confidence, and energy. Explain what tone conveyed, where it helped or
 hurt, and how to fix specific moments — with timestamps.
 
-**Anticipated approach:** derive pace/pauses/filler-word counts from the
-Phase 2 transcript + audio timing data (mostly free/local, using the
-existing transcript's word-level timestamps if Whisper provides them,
-plus basic signal analysis for pauses/energy). The interpretive
-narrative ("what your tone conveyed and how to fix it") again needs LLM
-reasoning — same paid-API tradeoff as Phase 2, to be re-flagged before
-building.
+Built:
+- **Word-level timestamps:** `transcribe_with_word_timestamps()` reuses
+  the same cached faster-whisper model as Phase 2
+  (`word_timestamps=True`), via a shared model-loading helper. Phase
+  2's original `transcribe_recording()` path is unchanged — same
+  behavior as before.
+- **Local/free signal processing** (no new heavy dependency — audio is
+  decoded via faster-whisper's bundled PyAV, no librosa/soundfile
+  needed): speaking pace (WPM overall + per pause-delimited chunk as a
+  per-answer proxy), long pauses (>1.5s, with timestamps), filler word
+  counts/rate/timestamps (um, uh, like, you know, sort of, kind of, i
+  mean, basically, etc — phrases not double-counted), RMS energy
+  variation over 0.5s windows (mean, variation coefficient,
+  quietest/loudest moments, capped timeline).
+- **Interpretive narrative:** `analyze_voice_metrics()` sends only the
+  computed metrics (never raw audio) to the Claude API — same
+  paid-API pattern as Phase 2, text-only, cheap, flagged to and
+  approved by the user before building. Produces a narrative on what
+  the patterns conveyed (confidence/hesitation/energy), specific
+  timestamped moments that helped or hurt, and concrete fixes.
+- `POST /api/sessions/{id}/analyze-voice` / `GET
+  /api/sessions/{id}/voice-analysis` — new `voice_analyses` table
+  (`CREATE TABLE IF NOT EXISTS`, existing DBs upgrade in place). Same
+  error-handling pattern as Phase 2: 404 missing session, clear 500 if
+  `ANTHROPIC_API_KEY` unset, 500 on transcription/decode/API failure.
+- Frontend: "Analyze Voice & Tone" button per session alongside the
+  Phase 2 "Analyze" button, loading state, renders narrative + key
+  metrics + timestamped moments inline.
+- `tests/test_voice.py`: 12 new pytest tests (whisper, signal
+  processing, and Claude API all mocked/monkeypatched).
+  **25/25 total tests passing** (5 Phase 1 + 8 Phase 2 + 12 Phase 3) —
+  independently re-verified: ran pytest myself, booted the live
+  server, hit `/api/upload` and `/api/sessions/{id}/analyze-voice` for
+  real, confirmed the missing-API-key path returns the expected clean
+  500.
+
+**Note:** built via a resumed Claude Code CLI session after it hit a
+Pro-plan session-usage limit mid-Phase-3 (partial `main.py`/frontend
+edits were left in the working tree, uncommitted); resumed with
+`--resume <session-id>` using purchased API credits to finish cleanly
+rather than restarting from scratch.
 
 ---
 
